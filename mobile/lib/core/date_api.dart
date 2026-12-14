@@ -19,6 +19,9 @@ class DateApi {
   final Dio _http;
   _Session? _session;
   Future<_Session>? _renewing;
+  Future<void> _storageTail = Future<void>.value();
+  Object _lifetime = Object();
+  Object? _signInAttempt;
   bool _closing = false;
 
   static BaseOptions _options() {
@@ -43,6 +46,8 @@ class DateApi {
 
   Uri get origin => Uri.parse(_http.options.baseUrl);
 
+  Object? get sessionScope => _closing || _session == null ? null : _lifetime;
+
   Future<void> register({
     required String email,
     required String password,
@@ -61,45 +66,68 @@ class DateApi {
   }
 
   Future<JsonMap> signIn(String email, String password) async {
+    if (_closing) throw StateError('Sign-out is already in progress.');
+    final attempt = _signInAttempt = Object();
     final response = await _http.post<JsonMap>(
       '/v1/auth/login',
       data: {'email': email, 'password': password},
     );
-    await _save(_Session.fromResponse(response.data!));
-    return await me();
+    if (!identical(attempt, _signInAttempt)) {
+      throw StateError('Session changed.');
+    }
+    final next = _Session.fromResponse(response.data!);
+    final lifetime = _beginSession();
+    try {
+      await _save(next, lifetime);
+      _requireSession(lifetime);
+      final profile = await me();
+      _requireSession(lifetime);
+      return profile;
+    } catch (_) {
+      if (!_closing && identical(lifetime, _lifetime)) await _clear(lifetime);
+      rethrow;
+    }
   }
 
   Future<JsonMap?> restore() async {
-    final saved = await _storage.read(key: _sessionKey);
+    final lifetime = _beginSession();
+    final saved = await _withStorage(() => _storage.read(key: _sessionKey));
+    _requireLifetime(lifetime);
     if (saved == null) return null;
     try {
       final data = jsonDecode(saved);
       _session = _Session.fromStorage(data as JsonMap);
     } on FormatException {
-      await _clear();
+      await _clear(lifetime);
       return null;
     } on TypeError {
-      await _clear();
+      await _clear(lifetime);
       return null;
     }
     try {
-      return await me();
+      final profile = await me();
+      _requireSession(lifetime);
+      return profile;
     } on DioException catch (error) {
       if (error.response?.statusCode != 401) rethrow;
-      await _clear();
+      await _clear(lifetime);
       return null;
     }
   }
 
   Future<JsonMap> me() async => (await request<JsonMap>('/v1/me')).data!;
 
-  Future<String> accessToken() async {
-    final current = _session;
-    if (current == null || _closing) throw StateError('No active session.');
+  Future<String> accessToken() => _accessToken(_lifetime);
+
+  Future<String> _accessToken(Object lifetime) async {
+    _requireSession(lifetime);
+    final current = _session!;
     final expiresSoon = !current.validUntil.isAfter(
       DateTime.now().add(const Duration(seconds: 5)),
     );
-    return (expiresSoon ? await _renew() : current).access;
+    final usable = expiresSoon ? await _renew(lifetime) : current;
+    _requireSession(lifetime);
+    return usable.access;
   }
 
   Future<Response<T>> request<T>(
@@ -109,30 +137,44 @@ class DateApi {
     String? contentType,
     ResponseType? responseType,
   }) async {
-    Future<Response<T>> send(String token) => _http.request<T>(
-      path,
-      data: data,
-      options: Options(
-        method: method,
-        contentType: contentType,
-        responseType: responseType,
-        headers: {'Authorization': 'Bearer $token'},
-      ),
-    );
-    final token = await accessToken();
+    final lifetime = _lifetime;
+    Future<Response<T>> send(String token) async {
+      _requireSession(lifetime);
+      try {
+        final response = await _http.request<T>(
+          path,
+          data: data,
+          options: Options(
+            method: method,
+            contentType: contentType,
+            responseType: responseType,
+            headers: {'Authorization': 'Bearer $token'},
+          ),
+        );
+        _requireSession(lifetime);
+        return response;
+      } on DioException {
+        _requireSession(lifetime);
+        rethrow;
+      }
+    }
+
+    final token = await _accessToken(lifetime);
     try {
       return await send(token);
     } on DioException catch (error) {
-      if (error.response?.statusCode != 401 || _closing || _session == null) {
-        rethrow;
-      }
-      // Private routes authorize before mutation. Retry once after rotation.
-      if (_session!.access == token) await _renew();
-      return await send(await accessToken());
+      _requireSession(lifetime);
+      if (error.response?.statusCode != 401) rethrow;
+      // Private routes authorize before mutation. Retry only in this session.
+      if (_session!.access == token) await _renew(lifetime);
+      return await send(await _accessToken(lifetime));
     }
   }
 
   Future<void> signOut() async {
+    if (_closing) throw StateError('Sign-out is already in progress.');
+    final lifetime = _lifetime;
+    _signInAttempt = null;
     _closing = true;
     try {
       await _renewing;
@@ -143,48 +185,84 @@ class DateApi {
           data: {'refresh_token': current.refresh},
         );
       }
-      await _clear();
+      await _clear(lifetime);
+      _lifetime = Object();
     } finally {
       _closing = false;
     }
   }
 
-  Future<_Session> _renew() async {
+  Future<_Session> _renew(Object lifetime) async {
+    _requireSession(lifetime);
     if (_renewing case final pending?) return pending;
-    final input = _session;
-    if (input == null || _closing) throw StateError('No active session.');
-    final attempt = _rotate(input);
+    final attempt = _rotate(_session!, lifetime);
     _renewing = attempt;
     try {
       return await attempt;
     } finally {
-      _renewing = null;
+      if (identical(_renewing, attempt)) _renewing = null;
     }
   }
 
-  Future<_Session> _rotate(_Session previous) async {
+  Future<_Session> _rotate(_Session previous, Object lifetime) async {
     try {
       final response = await _http.post<JsonMap>(
         '/v1/auth/refresh',
         data: {'refresh_token': previous.refresh},
       );
       final next = _Session.fromResponse(response.data!);
-      await _save(next);
+      await _save(next, lifetime);
       return next;
     } on DioException catch (error) {
-      if (error.response?.statusCode == 401) await _clear();
+      _requireLifetime(lifetime);
+      if (error.response?.statusCode == 401) await _clear(lifetime);
       rethrow;
     }
   }
 
-  Future<void> _save(_Session value) async {
-    await _storage.write(key: _sessionKey, value: jsonEncode(value.toJson()));
-    _session = value;
+  Object _beginSession() {
+    if (_closing) throw StateError('Sign-out is already in progress.');
+    _signInAttempt = null;
+    _session = null;
+    _renewing = null;
+    return _lifetime = Object();
   }
 
-  Future<void> _clear() async {
+  void _requireLifetime(Object lifetime) {
+    if (!identical(lifetime, _lifetime)) throw StateError('Session changed.');
+  }
+
+  void _requireSession(Object lifetime) {
+    _requireLifetime(lifetime);
+    if (_closing || _session == null) throw StateError('No active session.');
+  }
+
+  // Native secure storage operations cannot be cancelled once dispatched.
+  Future<T> _withStorage<T>(Future<T> Function() action) {
+    final result = _storageTail.then((_) => action());
+    _storageTail = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
+
+  Future<void> _save(_Session value, Object lifetime) => _withStorage(() async {
+    _requireLifetime(lifetime);
+    await _storage.write(key: _sessionKey, value: jsonEncode(value.toJson()));
+    _requireLifetime(lifetime);
+    _session = value;
+  });
+
+  Future<void> _clear(Object lifetime) {
+    _requireLifetime(lifetime);
     _session = null;
-    await _storage.delete(key: _sessionKey);
+    return _withStorage(() async {
+      _requireLifetime(lifetime);
+      await _storage.delete(key: _sessionKey);
+      _requireLifetime(lifetime);
+      _session = null;
+    });
   }
 }
 

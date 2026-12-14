@@ -11,27 +11,48 @@ final sessionProvider = AsyncNotifierProvider<SessionController, JsonMap?>(
   SessionController.new,
 );
 
+final activeSessionScopeProvider = Provider<Object?>((ref) {
+  final profile = ref.watch(sessionProvider).value;
+  return profile == null ? null : ref.watch(apiProvider).sessionScope;
+});
+
 class SessionController extends AsyncNotifier<JsonMap?> {
   DateApi get _api => ref.read(apiProvider);
+  int _transition = 0;
 
   @override
   Future<JsonMap?> build() => ref.watch(apiProvider).restore();
 
   Future<void> signIn(String email, String password) async {
-    state = AsyncData(await _api.signIn(email, password));
+    final transition = ++_transition;
+    final previous = _api.sessionScope;
+    try {
+      final profile = await _api.signIn(email, password);
+      if (transition != _transition) throw StateError('Session changed.');
+      state = AsyncData(profile);
+    } catch (_) {
+      if (transition == _transition &&
+          !identical(previous, _api.sessionScope)) {
+        state = const AsyncData(null);
+      }
+      rethrow;
+    }
   }
 
   Future<void> rename(String name) async {
+    final transition = _transition;
     final response = await _api.request<JsonMap>(
       '/v1/me',
       method: 'PATCH',
       data: {'display_name': name},
     );
+    if (transition != _transition) throw StateError('Session changed.');
     state = AsyncData(response.data!);
   }
 
   Future<void> signOut() async {
+    final transition = ++_transition;
     await _api.signOut();
-    state = const AsyncData(null);
+    if (transition == _transition) state = const AsyncData(null);
   }
 }

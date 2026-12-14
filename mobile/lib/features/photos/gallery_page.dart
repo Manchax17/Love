@@ -14,6 +14,7 @@ class GalleryPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final couple = ref.watch(coupleProvider);
+    final scope = ref.watch(activeSessionScopeProvider);
     return Scaffold(
       appBar: AppBar(title: const Text('Our gallery')),
       body: SafeArea(
@@ -21,9 +22,9 @@ class GalleryPage extends ConsumerWidget {
           skipLoadingOnRefresh: false,
           loading: () => const Center(child: CircularProgressIndicator()),
           error: (error, _) => Center(child: Text(safeError(error))),
-          data: (value) => value == null
+          data: (value) => value == null || scope == null
               ? const Center(child: Text('Link your accounts to share photos.'))
-              : _Album(key: ValueKey(value['id'])),
+              : _Album(key: ValueKey((scope, value['id']))),
         ),
       ),
     );
