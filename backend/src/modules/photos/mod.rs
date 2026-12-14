@@ -124,7 +124,7 @@ async fn attach(tx: &mut sqlx::PgConnection, key: &str) -> Result<(), ApiError> 
     Ok(())
 }
 
-#[utoipa::path(post, path = "/v1/photos", request_body(content = String, content_type = "image/jpeg, image/png"), security(("bearer" = [])),
+#[utoipa::path(post, path = "/v1/photos", request_body(content(("image/jpeg"), ("image/png"))), security(("bearer" = [])),
     responses((status = 201, body = Photo), (status = 401), (status = 404), (status = 413), (status = 415), (status = 422)))]
 async fn upload(
     State(state): State<AppState>,
@@ -162,7 +162,7 @@ async fn upload(
 }
 
 #[utoipa::path(get, path = "/v1/photos/{id}", params(("id" = Uuid, Path)), security(("bearer" = [])),
-    responses((status = 200, content_type = "image/jpeg"), (status = 401), (status = 404)))]
+    responses((status = 200, content(("image/jpeg"))), (status = 401), (status = 404)))]
 async fn read(
     State(state): State<AppState>,
     Identity(user): Identity,
@@ -201,7 +201,7 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[utoipa::path(put, path = "/v1/me/avatar", request_body(content = String, content_type = "image/jpeg, image/png"), security(("bearer" = [])),
+#[utoipa::path(put, path = "/v1/me/avatar", request_body(content(("image/jpeg"), ("image/png"))), security(("bearer" = [])),
     responses((status = 204), (status = 401), (status = 413), (status = 415), (status = 422)))]
 async fn put_avatar(
     State(state): State<AppState>,
@@ -221,7 +221,7 @@ async fn put_avatar(
 }
 
 #[utoipa::path(get, path = "/v1/users/{id}/avatar", params(("id" = Uuid, Path)), security(("bearer" = [])),
-    responses((status = 200, content_type = "image/jpeg"), (status = 401), (status = 404)))]
+    responses((status = 200, content(("image/jpeg"))), (status = 401), (status = 404)))]
 async fn read_avatar(
     State(state): State<AppState>,
     Identity(user): Identity,
