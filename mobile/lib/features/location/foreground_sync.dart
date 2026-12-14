@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
@@ -196,13 +198,15 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
         );
         return;
       }
-      _position =
-          Geolocator.getPositionStream(
-            locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.medium,
-              distanceFilter: 0,
-            ),
-          ).listen(
+      // The OS still enforces foreground permission; no Google Location Accuracy opt-in is needed.
+      final settings = defaultTargetPlatform == TargetPlatform.android
+          ? AndroidSettings(
+              forceLocationManager: true,
+              accuracy: LocationAccuracy.high,
+            )
+          : const LocationSettings(accuracy: LocationAccuracy.medium);
+      _position = Geolocator.getPositionStream(locationSettings: settings)
+          .listen(
             (position) => unawaited(_sendPosition(position, epoch)),
             onError: (Object _) {
               if (mounted && epoch == _locationEpoch) {
