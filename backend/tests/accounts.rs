@@ -3,7 +3,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use dateapp_api::app;
+use dateapp_api::{AppState, app};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -75,7 +75,7 @@ async fn login(api: &Router) -> Value {
 
 #[sqlx::test]
 async fn validates_registration_and_manages_only_own_profile(pool: PgPool) {
-    let api = app(pool);
+    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
     assert_eq!(
         call(&api, Method::GET, "/v1/me", Value::Null, None).await,
         (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
@@ -158,7 +158,7 @@ async fn validates_registration_and_manages_only_own_profile(pool: PgPool) {
 
 #[sqlx::test]
 async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
-    let api = app(pool);
+    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
     register(&api).await;
     let tokens = login(&api).await;
     let refresh = json!({"refresh_token":tokens["refresh_token"]});
@@ -233,7 +233,7 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
 
 #[sqlx::test]
 async fn repeated_login_attempts_are_throttled_per_account(pool: PgPool) {
-    let api = app(pool);
+    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
     register(&api).await;
     for _ in 0..5 {
         assert_eq!(
@@ -320,7 +320,7 @@ async fn invite(api: &Router, token: &str) -> Value {
 
 #[sqlx::test]
 async fn pairing_is_private_one_time_and_revocable(pool: PgPool) {
-    let api = app(pool);
+    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
     let b = create_account(&api, "b@example.test", "Blair").await;
     let c = create_account(&api, "c@example.test", "Casey").await;
@@ -392,7 +392,7 @@ async fn pairing_is_private_one_time_and_revocable(pool: PgPool) {
 
 #[sqlx::test]
 async fn concurrent_accept_has_one_winner_and_deleting_issuer_releases_survivor(pool: PgPool) {
-    let api = app(pool);
+    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
     let b = create_account(&api, "b@example.test", "Blair").await;
     let c = create_account(&api, "c@example.test", "Casey").await;
@@ -436,4 +436,122 @@ async fn concurrent_accept_has_one_winner_and_deleting_issuer_releases_survivor(
         StatusCode::NOT_FOUND
     );
     invite(&api, winner).await;
+}
+
+async fn image_call(
+    api: &Router,
+    method: Method,
+    path: &str,
+    token: &str,
+    data: &'static [u8],
+) -> (StatusCode, Option<String>, axum::body::Bytes) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .body(Body::from(data))
+        .expect("valid image request");
+    let response = api
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("infallible service");
+    let status = response.status();
+    let kind = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    (
+        status,
+        kind,
+        to_bytes(response.into_body(), 8192)
+            .await
+            .expect("small fixture response"),
+    )
+}
+
+#[sqlx::test]
+async fn photos_use_private_storage_and_remove_gps_metadata(pool: PgPool) {
+    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    let d = create_account(&api, "d@example.test", "Drew").await;
+    for (owner, partner) in [(&a, &b), (&c, &d)] {
+        assert_eq!(
+            call(
+                &api,
+                Method::POST,
+                "/v1/couple/accept",
+                invite(&api, owner).await,
+                Some(partner)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+    }
+    let bytes = include_bytes!("fixtures/synthetic-gps.jpg");
+    assert!(bytes.windows(6).any(|w| w == b"Exif\0\0"));
+    let (status, _, body) = image_call(&api, Method::POST, "/v1/photos", &a, b"not an image").await;
+    assert_eq!(
+        (
+            status,
+            serde_json::from_slice::<Value>(&body).expect("error JSON")
+        ),
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            json!({"error":"unsupported_image"})
+        )
+    );
+    let (status, _, body) = image_call(&api, Method::POST, "/v1/photos", &a, bytes).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let photo: Value = serde_json::from_slice(&body).expect("photo metadata");
+    let id = photo["id"].as_str().expect("photo id");
+    let path = format!("/v1/photos/{id}");
+    let (status, kind, image) = image_call(&api, Method::GET, &path, &b, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(kind.as_deref(), Some("image/jpeg"));
+    assert!(image.starts_with(&[0xff, 0xd8]));
+    assert!(!image.windows(6).any(|w| w == b"Exif\0\0"));
+    assert_eq!(
+        call(&api, Method::GET, "/v1/photos", Value::Null, Some(&b))
+            .await
+            .1["items"][0]["id"],
+        id
+    );
+    assert_eq!(
+        call(&api, Method::GET, "/v1/photos", Value::Null, Some(&c))
+            .await
+            .1,
+        json!({"items":[], "next_before":null})
+    );
+    assert_eq!(
+        call(&api, Method::GET, &path, Value::Null, Some(&c)).await,
+        (StatusCode::NOT_FOUND, json!({"error":"not_found"}))
+    );
+    assert_eq!(
+        call(&api, Method::DELETE, &path, Value::Null, Some(&b))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        image_call(&api, Method::GET, &path, &b, b"").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&api, Method::DELETE, &path, Value::Null, Some(&a))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&api, Method::GET, &path, Value::Null, Some(&b))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
 }

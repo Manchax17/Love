@@ -1,11 +1,13 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../core/date_api.dart';
 import '../../core/session.dart';
+import '../photos/photos.dart';
 
 final coupleProvider = FutureProvider.autoDispose<JsonMap?>((ref) async {
   if (ref.watch(sessionProvider).value == null) return null;
@@ -233,6 +235,7 @@ class _CouplePageState extends ConsumerState<CouplePage> {
         ref.watch(sessionProvider).value?['display_name'] as String? ?? '';
     final partner = (couple['partner'] as JsonMap)['display_name'] as String;
     final theme = Theme.of(context);
+    final latest = ref.watch(latestReceivedProvider);
     return [
       DecoratedBox(
         decoration: BoxDecoration(
@@ -244,6 +247,18 @@ class _CouplePageState extends ConsumerState<CouplePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              Wrap(
+                spacing: AlbumStyle.gap,
+                children: [
+                  if (ref.watch(sessionProvider).value?['id']
+                      case final String own)
+                    ProfilePortrait(id: own, name: me),
+                  if ((couple['partner'] as JsonMap)['id']
+                      case final String other)
+                    ProfilePortrait(id: other, name: partner),
+                ],
+              ),
+              const SizedBox(height: AlbumStyle.gap),
               Text('OUR ALBUM', style: theme.textTheme.labelLarge),
               const SizedBox(height: AlbumStyle.gap),
               Text('$me & $partner', style: theme.textTheme.displaySmall),
@@ -254,6 +269,32 @@ class _CouplePageState extends ConsumerState<CouplePage> {
         ),
       ),
       const SizedBox(height: AlbumStyle.gap),
+      Text('Latest from your partner', style: theme.textTheme.titleLarge),
+      const SizedBox(height: AlbumStyle.gap),
+      latest.when(
+        loading: () => const LinearProgressIndicator(),
+        error: (error, _) => TextButton(
+          onPressed: () => ref.invalidate(latestReceivedProvider),
+          child: const Text('Could not load latest photo. Retry'),
+        ),
+        data: (photo) => photo == null
+            ? const Text('No photos received yet.')
+            : ClipRRect(
+                borderRadius: BorderRadius.circular(AlbumStyle.radius),
+                child: SizedBox(
+                  height: 220,
+                  child: PrivateImage(
+                    path: '/v1/photos/${photo['id']}',
+                    label: 'Latest photo from your partner',
+                  ),
+                ),
+              ),
+      ),
+      const SizedBox(height: AlbumStyle.gap),
+      FilledButton(
+        onPressed: () => context.push('/capture'),
+        child: const Text('Share a photo'),
+      ),
       OutlinedButton(
         onPressed: _busy ? null : () => _date(couple),
         child: Text(

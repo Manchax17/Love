@@ -103,7 +103,7 @@ impl Modify for BearerDoc {
     modifiers(&BearerDoc))]
 pub(crate) struct Doc;
 
-pub(crate) fn router() -> Router<PgPool> {
+pub(crate) fn router() -> Router<crate::AppState> {
     Router::new()
         .route("/v1/auth/register", post(register))
         .route("/v1/auth/login", post(login))

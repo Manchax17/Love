@@ -211,6 +211,8 @@ String safeError(Object error) {
       403 => 'You do not have permission to do that.',
       404 => 'This item is no longer available.',
       409 => 'That request conflicts with the current state.',
+      413 => 'Choose a photo under 8 MB.',
+      415 => 'Choose a JPEG or PNG photo.',
       422 => 'Check the details and try again.',
       429 => 'Too many attempts. Wait a minute and try again.',
       null => 'Could not reach DateAPP. Check your connection and try again.',

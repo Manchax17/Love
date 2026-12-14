@@ -1,9 +1,10 @@
 mod error;
+mod infrastructure;
 mod modules;
 
 use axum::{
     Json, Router,
-    extract::{MatchedPath, State},
+    extract::{FromRef, MatchedPath, State},
     http::{HeaderValue, Request, StatusCode, header},
     routing::get,
 };
@@ -22,8 +23,42 @@ struct Health {
 #[openapi(paths(health), components(schemas(Health, ErrorBody)))]
 struct Api;
 
-/// Build the public HTTP interface with a shared database pool.
-pub fn app(pool: PgPool) -> Router {
+#[derive(Clone)]
+pub struct AppState {
+    pool: PgPool,
+    storage: infrastructure::Storage,
+}
+
+impl AppState {
+    pub fn from_env(pool: PgPool) -> Result<Self, &'static str> {
+        Ok(Self {
+            pool,
+            storage: infrastructure::Storage::from_env()?,
+        })
+    }
+
+    pub async fn maintain(self) {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            timer.tick().await;
+            if infrastructure::clean_objects(&self.pool, &self.storage)
+                .await
+                .is_err()
+            {
+                tracing::warn!("could not scan pending object deletions");
+            }
+        }
+    }
+}
+
+impl FromRef<AppState> for PgPool {
+    fn from_ref(state: &AppState) -> Self {
+        state.pool.clone()
+    }
+}
+
+/// Build the HTTP interface without opening a listener.
+pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route(
@@ -32,11 +67,13 @@ pub fn app(pool: PgPool) -> Router {
                 let mut api = Api::openapi();
                 api.merge(modules::auth::Doc::openapi());
                 api.merge(modules::couples::Doc::openapi());
+                api.merge(modules::photos::Doc::openapi());
                 Json(api)
             }),
         )
         .merge(modules::auth::router())
         .merge(modules::couples::router())
+        .merge(modules::photos::router())
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -50,7 +87,7 @@ pub fn app(pool: PgPool) -> Router {
                 tracing::info_span!("http_request", method = %request.method(), route)
             }),
         )
-        .with_state(pool)
+        .with_state(state)
 }
 
 #[utoipa::path(

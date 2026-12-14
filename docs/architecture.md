@@ -45,7 +45,7 @@ erDiagram
 | `users`, `sessions` | Random UUID IDs; unique normalized email. Session token digests are separately unique; timestamps bound access and refresh; a user deletion cascades to sessions. |
 | `couples`, `couple_members` | Each active user occupies exactly one row at most; two slots per couple enforced by a unique pair and slot check. Join creates both memberships together. Unlink removes both, never reuses an old couple ID and hides historical shared data. |
 | `couple_invitations` | Unique code digest, one invite per issuer, expiry and transactional consumption. Possession of a code and a distinct signed-in account are required; invite codes are not bound to a recipient email. |
-| `photos` | Owner FK, optional couple scope for profiles, unique private object key, indexed chronological feed. Deletion removes visibility and cleans up the object; cross-store operations cannot be a database transaction. |
+| `photos`, `object_cleanup` | Owner FK, optional couple scope for profiles, unique private object key, indexed chronological feed. PostgreSQL records upload staging and deletion candidates. A committed deletion removes visibility immediately; the cleanup pass finishes private object deletion even if S3 was temporarily unavailable. |
 | `locations`, `location_preferences` | One row per active member per table. Disable and unlink remove coordinates. Coordinate constraints and latest-only updates; reads filter by expiry even before physical purge. |
 | `memories`, `notifications`, `device_tokens` | No speculative migration. Extend by couple-scoped memories and a notification adapter once a consumer exists. |
 
@@ -55,7 +55,7 @@ erDiagram
 - Loopback HTTP is for Linux development with synthetic accounts only. For physical devices prefer `adb reverse`; never publish database or object ports. A production TLS terminator must not put credentials or resource payloads in access logs.
 - Authentication controls use account and service-wide fixed windows. These limits suit a private pilot; a production TLS proxy also needs network-aware abuse protection. Registration does not verify email ownership, and a duplicate-registration status reveals that an address is registered.
 - Concurrency: exercise racing accepts, refresh, unlink, and opt-out. A committed opt-out stops new authorized reads, not responses already delivered or already in flight.
-- Deletion across SQL and S3 must fail visibly or use a durable cleanup path. Verify behavior on object-store outages before inviting real users.
+- Deletion across SQL and S3 uses a durable cleanup table. Verify backlog alerting and prolonged object-store failure before inviting real users. Unlink hides the prior album; account deletion removes that user's photos and schedules their private objects for cleanup.
 
 ## Roadmap
 

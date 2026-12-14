@@ -8,6 +8,8 @@ import 'core/session.dart';
 import 'features/auth/auth_pages.dart';
 import 'features/couple/couple_page.dart';
 import 'features/profile/profile_page.dart';
+import 'features/photos/capture_page.dart';
+import 'features/photos/gallery_page.dart';
 
 void main() => runApp(const MyApp());
 
@@ -48,12 +50,18 @@ final _routerProvider = Provider<GoRouter>((ref) {
         path: '/register',
         builder: (_, _) => const AuthPage(registration: true),
       ),
+      GoRoute(path: '/capture', builder: (_, _) => const CapturePage()),
+      GoRoute(
+        path: '/avatar',
+        builder: (_, _) => const CapturePage(avatar: true),
+      ),
       ShellRoute(
         builder: (context, state, child) =>
             _AlbumShell(path: state.matchedLocation, child: child),
         routes: [
           GoRoute(path: '/home', builder: (_, _) => const CouplePage()),
           GoRoute(path: '/profile', builder: (_, _) => const ProfilePage()),
+          GoRoute(path: '/gallery', builder: (_, _) => const GalleryPage()),
         ],
       ),
     ],
@@ -121,11 +129,19 @@ class _AlbumShell extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
     body: child,
     bottomNavigationBar: NavigationBar(
-      selectedIndex: path == '/profile' ? 1 : 0,
+      selectedIndex: switch (path) {
+        '/gallery' => 1,
+        '/profile' => 2,
+        _ => 0,
+      },
       onDestinationSelected: (index) =>
-          context.go(index == 0 ? '/home' : '/profile'),
+          context.go(const ['/home', '/gallery', '/profile'][index]),
       destinations: const [
         NavigationDestination(icon: Icon(Icons.favorite_border), label: 'Home'),
+        NavigationDestination(
+          icon: Icon(Icons.photo_library_outlined),
+          label: 'Gallery',
+        ),
         NavigationDestination(
           icon: Icon(Icons.person_outline),
           label: 'Profile',

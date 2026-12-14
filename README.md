@@ -12,6 +12,8 @@ export GARAGE_RPC_SECRET="$(openssl rand -hex 32)"
 export GARAGE_DEFAULT_ACCESS_KEY="GK$(openssl rand -hex 16)"
 export GARAGE_DEFAULT_SECRET_KEY="$(openssl rand -hex 32)"
 export DATABASE_URL="postgres://dateapp:${POSTGRES_PASSWORD}@127.0.0.1:15432/dateapp"
+export S3_ACCESS_KEY_ID="$GARAGE_DEFAULT_ACCESS_KEY"
+export S3_SECRET_ACCESS_KEY="$GARAGE_DEFAULT_SECRET_KEY"
 docker compose up -d --wait
 ```
 
@@ -26,7 +28,7 @@ cargo run --locked
 
 The API binds to `127.0.0.1:3000` by default; it applies embedded versioned migrations at startup. In a second terminal, `curl --fail http://127.0.0.1:3000/health` checks database readiness. `GET /openapi.json` lists implemented operations.
 
-Run the backend checks with working `DATABASE_URL`:
+Run the backend checks with working `DATABASE_URL` and the same S3 credentials. `S3_ENDPOINT` defaults to `http://127.0.0.1:19000`; `S3_REGION` defaults to `garage`. The storage client refuses non-loopback HTTP.
 
 ```bash
 cargo fmt --all -- --check

@@ -3,7 +3,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use dateapp_api::app;
+use dateapp_api::{AppState, app};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -24,12 +24,20 @@ async fn get(router: Router, path: &str) -> (StatusCode, Value) {
 #[sqlx::test]
 async fn health_probes_the_database(pool: PgPool) {
     assert_eq!(
-        get(app(pool.clone()), "/health").await,
+        get(
+            app(AppState::from_env(pool.clone()).expect("test S3 configuration")),
+            "/health"
+        )
+        .await,
         (StatusCode::OK, json!({"status": "ok"}))
     );
     pool.close().await;
     assert_eq!(
-        get(app(pool), "/health").await,
+        get(
+            app(AppState::from_env(pool).expect("test S3 configuration")),
+            "/health"
+        )
+        .await,
         (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "unavailable"})
@@ -39,7 +47,11 @@ async fn health_probes_the_database(pool: PgPool) {
 
 #[sqlx::test]
 async fn openapi_documents_the_health_contract(pool: PgPool) {
-    let (status, body) = get(app(pool), "/openapi.json").await;
+    let (status, body) = get(
+        app(AppState::from_env(pool).expect("test S3 configuration")),
+        "/openapi.json",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let responses = &body["paths"]["/health"]["get"]["responses"];
     assert!(responses.get("200").is_some());

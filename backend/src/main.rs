@@ -17,11 +17,13 @@ async fn main() -> Result<(), String> {
         .run(&pool)
         .await
         .map_err(|_| "could not apply PostgreSQL migrations")?;
+    let state = dateapp_api::AppState::from_env(pool)?;
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|_| "could not bind the configured HTTP address")?;
     tracing::info!(bind = %config.bind_addr, "HTTP listener ready");
-    axum::serve(listener, dateapp_api::app(pool))
+    tokio::spawn(state.clone().maintain());
+    axum::serve(listener, dateapp_api::app(state))
         .with_graceful_shutdown(async {
             if tokio::signal::ctrl_c().await.is_err() {
                 tracing::error!("could not install shutdown signal handler");

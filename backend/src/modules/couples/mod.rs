@@ -52,7 +52,7 @@ struct RelationshipDate {
 )]
 pub(crate) struct Doc;
 
-pub(crate) fn router() -> Router<PgPool> {
+pub(crate) fn router() -> Router<crate::AppState> {
     Router::new()
         .route("/v1/couple/invitations", post(invite))
         .route("/v1/couple/accept", post(accept))

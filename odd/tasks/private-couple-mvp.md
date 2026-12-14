@@ -21,7 +21,7 @@ Feature branch: `feat/private-couple-mvp`. Deliver in independently verifiable l
 - T2 — S2, S8–S9 · Compose, PostgreSQL migration boot, health and backend checks · functional checks passed, independent verification and native review blocked by session Git identity · `df4208a`.
 - T3 — S3, S9 · Users, rate limits and revocable sessions · functional checks passed; independent and native review blocked by session Git identity · `aaa047c`.
 - T4 — S7–S8 · Flutter foundation, real login and secure session storage · widget/unit checks passed; independent review blocked by session Git identity; Android smoke tracked in T8 · `01e0760`.
-- T5 — S4, S7–S9 · Invitation, join, home, date and unlink · Rust checks passed; Flutter checks running; independent review blocked by session Git identity · commit pending.
+- T5 — S4, S7–S9 · Invitation, join, home, date and unlink · Rust and Flutter functional checks passed; independent review blocked by session Git identity · `fa7e5fb`.
 - T6 — S5, S7–S9 · Private images, profile picture and gallery · inline; independent verification due · in progress · commit pending.
 - T7 — S6–S9 · Opt-in location, expiry, WebSocket invalidation and MapLibre · independent verification · pending · commit pending.
 - T8 — S8–S10 · CI, integration matrix, Android flow, validation report and Rust guide · independent verification · pending · commit pending.

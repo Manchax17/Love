@@ -1,9 +1,11 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../core/date_api.dart';
 import '../../core/session.dart';
+import '../photos/photos.dart';
 
 class ProfilePage extends ConsumerStatefulWidget {
   const ProfilePage({super.key});
@@ -54,6 +56,15 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
         child: ListView(
           padding: const EdgeInsets.all(AlbumStyle.frame),
           children: [
+            if (profile?['id'] case final String id)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: ProfilePortrait(id: id, name: _name.text),
+              ),
+            TextButton(
+              onPressed: () => context.push('/avatar'),
+              child: const Text('Change profile photo'),
+            ),
             Text(
               profile?['email'] as String? ?? '',
               style: Theme.of(context).textTheme.labelLarge,
