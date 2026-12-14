@@ -34,4 +34,22 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
+## Android development client
+
+Use Flutter 3.50+ and a working Android SDK. With the backend running, start an emulator using `flutter emulators` followed by `flutter emulators --launch <id>`.
+
+```bash
+cd mobile
+flutter pub get
+flutter run --dart-define=API_ORIGIN=http://10.0.2.2:3000
+```
+
+For a USB-connected Android device with debugging enabled, use `adb devices`, then `adb reverse tcp:3000 tcp:3000` and `flutter run -d <device-id> --dart-define=API_ORIGIN=http://127.0.0.1:3000`. With two USB devices, use `adb -s <device-id> reverse tcp:3000 tcp:3000` on each. This does not expose the host to the LAN. Release builds require an explicit `https://` origin; only debug Android permits HTTP. The iOS scaffold is not device-validated.
+
+```bash
+dart format --output=none --set-exit-if-changed .
+flutter analyze
+flutter test
+```
+
 Do not use the development HTTP setup for personal photos or coordinates outside an isolated local test. The eventual release requires HTTPS and WSS. Nothing here deploys to a remote service.
