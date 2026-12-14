@@ -9,7 +9,7 @@ The table is the implementation target. The running server serves the implemente
 | `POST /v1/auth/login` | `{email,password}` → `200 {access_token,refresh_token,expires_in}`. |
 | `POST /v1/auth/refresh` | `{refresh_token}` → rotate it and return the same token envelope. |
 | `POST /v1/auth/logout` | `{refresh_token}` → `204`, revoke the session even when the access token expires. |
-| `GET`, `PATCH`, `DELETE /v1/me` | Read, update `{display_name}`, or erase the authenticated account. |
+| `GET`, `PATCH`, `DELETE /v1/me` | Read, update `{display_name}`, or erase the authenticated account after confirming `{password}`. |
 | `POST /v1/couple/invitations` | Generate a short-lived single-use invitation → `{code,expires_at}`. |
 | `POST /v1/couple/accept` | Accept explicitly with `{code}` to create both memberships. |
 | `GET`, `PATCH`, `DELETE /v1/couple` | Read partner/profile and date; set `{started_on}`; or unlink both accounts. |
@@ -20,5 +20,7 @@ The table is the implementation target. The running server serves the implemente
 | `PUT /v1/location/preference` | `{enabled:bool}`; opting out invalidates the last point. |
 | `PUT /v1/location` | `{latitude,longitude}` → replace latest point; requires consent and an active couple. |
 | `GET /v1/events` (WebSocket) | Bearer authentication at upgrade; events carry invalidation keys, not photos or coordinates. |
+
+Registration requires a password of at least 12 characters and at most 128 UTF-8 bytes. Login allows five attempts per normalized account per minute, including incorrect attempts, plus a service-wide limit. Unauthorized login does not distinguish an unknown account from a wrong password. Login and refresh return secrets once and are not cacheable. Use the latest refresh secret for logout; the same logout request is safe to repeat.
 
 Errors use `{"error":"<stable_code>"}` except protocol errors deliberately handled by framework extractors. Prefer `401` for invalid or expired credentials, `404` to avoid leaking someone else's resource, `409` for membership conflicts, `422` for invalid domain input, and `429` for throttled operations.

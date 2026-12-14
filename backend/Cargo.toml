@@ -6,14 +6,19 @@ rust-version = "1.96"
 publish = false
 
 [dependencies]
+argon2 = { version = "0.6.0", features = ["getrandom"] }
 axum = "0.8.9"
+base64 = "0.22.1"
+getrandom = "0.4"
+sha2 = "0.11"
 serde = { version = "1.0.230", features = ["derive"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid"] }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "signal"] }
-tower-http = { version = "0.7.1", features = ["trace"] }
+tower-http = { version = "0.7.1", features = ["set-header", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["json"] }
-utoipa = { version = "6.0.0", default-features = false, features = ["macros"] }
+utoipa = { version = "6.0.0", default-features = false, features = ["macros", "uuid"] }
+uuid = { version = "1.29.3", features = ["serde", "v4"] }
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }

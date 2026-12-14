@@ -17,7 +17,7 @@ flowchart LR
 | Decision | Reason |
 |---|---|
 | Axum handlers parse input, services own rules, SQLx owns persistence | Add a repository file only when a module has queries worth separating. Avoid generic repositories and dependency injection frameworks. |
-| Opaque access and refresh secrets | Generate each from 256 OS-random bits, persist SHA-256 digests only, and look up the active session each request. No JWT revocation lag. Access lasts 15 minutes; a rotated refresh secret has a 30-day absolute session deadline. |
+| Opaque access and refresh secrets | Generate each from 256 OS-random bits, persist SHA-256 digests only, and look up the active session each request. No JWT revocation lag. Access lasts 15 minutes; a rotated refresh secret has a 30-day absolute session deadline. Each rotation invalidates the previous access and refresh values atomically. The client must serialize refresh requests and treat a lost rotation response as requiring sign-in. |
 | Atomic refresh and couple transitions | Use conditional updates and stable lock ordering for two accounts. Membership, consumed invite, and disabled locations change transactionally. |
 | Authenticated image bytes instead of presigned download links | Once a couple unlinks, a new request must not retain a reusable URL granting access. Already downloaded data cannot be recalled. |
 | Re-encode decoded JPEG/PNG | Cap input, dimensions, and decode allocations; copy no metadata. Object keys are random, never supplied by clients. |
@@ -53,6 +53,7 @@ erDiagram
 
 - The API can read images and coordinates. This is **not end-to-end encrypted**. Password verifiers and session digests are not decryptable credentials. Local storage volumes are not application-encrypted. Limit host access; real use requires HTTPS/WSS, encrypted storage and backups, isolation, monitoring, and retention policies.
 - Loopback HTTP is for Linux development with synthetic accounts only. For physical devices prefer `adb reverse`; never publish database or object ports. A production TLS terminator must not put credentials or resource payloads in access logs.
+- Authentication controls use account and service-wide fixed windows. These limits suit a private pilot; a production TLS proxy also needs network-aware abuse protection. Registration does not verify email ownership, and a duplicate-registration status reveals that an address is registered.
 - Concurrency: exercise racing accepts, refresh, unlink, and opt-out. A committed opt-out stops new authorized reads, not responses already delivered or already in flight.
 - Deletion across SQL and S3 must fail visibly or use a durable cleanup path. Verify behavior on object-store outages before inviting real users.
 

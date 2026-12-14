@@ -1,15 +1,16 @@
 mod error;
+mod modules;
 
 use axum::{
     Json, Router,
     extract::{MatchedPath, State},
-    http::{Request, StatusCode},
+    http::{HeaderValue, Request, StatusCode, header},
     routing::get,
 };
 use error::{ApiError, ErrorBody};
 use serde::Serialize;
 use sqlx::PgPool;
-use tower_http::trace::TraceLayer;
+use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
 use utoipa::{OpenApi, ToSchema};
 
 #[derive(Serialize, ToSchema)]
@@ -25,7 +26,19 @@ struct Api;
 pub fn app(pool: PgPool) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/openapi.json", get(|| async { Json(Api::openapi()) }))
+        .route(
+            "/openapi.json",
+            get(|| async {
+                let mut api = Api::openapi();
+                api.merge(modules::auth::Doc::openapi());
+                Json(api)
+            }),
+        )
+        .merge(modules::auth::router())
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
                 let route = request
