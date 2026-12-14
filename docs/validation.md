@@ -8,11 +8,13 @@ This ledger distinguishes observed evidence from planned checks. No physical dev
 | Android | `flutter doctor -v` found Flutter 3.50.0, Dart 3.14.0, Android SDK 36.0.0 with platform android-37.0, accepted licenses, two ADB binaries, and no connected Android device. `flutter emulators` listed Pixel 6 and Medium Phone API 37. Chrome missing; not an Android requirement. |
 | Repository isolation | Git originally resolved to an ancestor with staged Rust exercise changes. `git init --initial-branch=feat/private-couple-mvp .` created a separate Git root at DateAPP. |
 | Dependency reconnaissance | Direct HTTPS queries to crates.io and pub.dev returned supported version and runtime constraints. The configured Google Search tool was unavailable due to its account policy; official registries and Garage documentation were used. Compile and Android build are separate checks. |
-| Explorer | The configured worker could not register after the local Git identity changed. No child work was started. |
+| Delegation | The explorer could not register; the backend writer was rejected at admission because the session's original Git root changed. Neither child started. The independent verifier and the native review facade also refused to attach to the new repository from this session. Native assessment rated infrastructure high risk; no review was performed and no receipt was issued. |
+| Local infrastructure | `docker compose config --quiet` and `docker compose up -d --wait` exited 0. PostgreSQL 18 and Garage 2.6.0 reported healthy, and Garage reported the initial `dateapp-private` bucket without website access. An unsigned HTTP request to list that bucket returned `403`. Signed S3 `PUT`, `GET` (matching bytes) and `DELETE` all passed on a disposable object. The first smoke invocation exited 127 because the Garage image has no `printenv` executable; the corrected invocation read this container's environment via Docker and did not display secrets. Application-side access is still pending. |
+| Backend foundation | RED: `cargo test --all-features` exited 101: both new route tests received `404` from the stub router. GREEN: formatting check, Clippy with `-D warnings` and the full suite exited 0, 2 tests passed; SQLx created isolated databases and applied migrations. Tested the health response and its `503` behavior on a closed pool, and the OpenAPI response contract. With `cargo run --locked`, startup applied migrations on DateAPP PostgreSQL, `/health` returned `{"status":"ok"}`, and `/openapi.json` contained the documented 503 response. |
 
 ## Check matrix still to run
 
-- Run real database and S3 processes and verify read/write under development credentials and denial without credentials.
+- Verify signed S3 writes and reads through the application using the local bucket; unsigned listing has already been denied.
 - Run Rust formatting, Clippy, unit and integration tests; run Dart formatting, Flutter analysis, widget tests, and Android build.
 - Verify the two-user journey and run isolation checks with a second unrelated couple.
 - Check location expiry, foreground lifecycle, explicit opt-out, permissions, unlink revocation, and full logout.

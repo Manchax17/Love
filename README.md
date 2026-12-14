@@ -1,0 +1,37 @@
+# DateAPP
+
+A private Android-first companion for couples. The MVP is in progress; the [validation ledger](docs/validation.md) records what actually ran. See [architecture](docs/architecture.md), the [API contract](docs/api.md), and the [visual direction](docs/visual-direction.md).
+
+## Run the local infrastructure on Linux
+
+Prerequisites: Docker Compose v2+, OpenSSL, Rust 1.96+ with rustfmt and Clippy. Run from the project root. Generate **local-only** keys once; reuse the same values with the same Compose volumes. Keep them outside Git. The initial development user owns its local database so SQLx integration tests can create isolated test databases.
+
+```bash
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export GARAGE_RPC_SECRET="$(openssl rand -hex 32)"
+export GARAGE_DEFAULT_ACCESS_KEY="GK$(openssl rand -hex 16)"
+export GARAGE_DEFAULT_SECRET_KEY="$(openssl rand -hex 32)"
+export DATABASE_URL="postgres://dateapp:${POSTGRES_PASSWORD}@127.0.0.1:15432/dateapp"
+docker compose up -d --wait
+```
+
+PostgreSQL (`15432`) and Garage S3 (`19000`) listen on loopback only. Garage initializes `dateapp-private` unless `GARAGE_DEFAULT_BUCKET` is set. No web site or public bucket is configured. `docker compose down` stops the services without removing volumes. If using a custom `POSTGRES_PORT`, update `DATABASE_URL` too.
+
+## Backend
+
+```bash
+cd backend
+cargo run --locked
+```
+
+The API binds to `127.0.0.1:3000` by default; it applies embedded versioned migrations at startup. In a second terminal, `curl --fail http://127.0.0.1:3000/health` checks database readiness. `GET /openapi.json` lists implemented operations.
+
+Run the backend checks with working `DATABASE_URL`:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+```
+
+Do not use the development HTTP setup for personal photos or coordinates outside an isolated local test. The eventual release requires HTTPS and WSS. Nothing here deploys to a remote service.

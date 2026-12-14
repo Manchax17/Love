@@ -17,8 +17,8 @@ Feature branch: `feat/private-couple-mvp`. Deliver in independently verifiable l
 
 ## Tasks
 
-- T1 — S1–S2, S7 · Environment evidence, technical design, API and UI direction · inline · in progress · commit pending.
-- T2 — S2, S8–S9 · Compose, PostgreSQL migration boot, health and backend checks · inline · pending · commit pending.
+- T1 — S1–S2, S7 · Environment evidence, technical design, API and UI direction · inline · done · `d57b91f`.
+- T2 — S2, S8–S9 · Compose, PostgreSQL migration boot, health and backend checks · inline · in progress · commit pending.
 - T3 — S3, S9 · Users, rate limits and revocable sessions · independent verification · pending · commit pending.
 - T4 — S7–S8 · Flutter foundation, real login and secure session storage · independent verification · pending · commit pending.
 - T5 — S4, S7–S9 · Invitation, join, home, date and unlink · independent verification · pending · commit pending.
