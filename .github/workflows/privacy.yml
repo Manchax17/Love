@@ -1,0 +1,51 @@
+name: DateAPP privacy checks
+
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install verified Gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/gitleaks_8.30.1_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$archive" \
+            | sha256sum --check --status
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan committed history for secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=0
+          "$RUNNER_TEMP/gitleaks" git --log-opts=--all --redact=100 --no-banner \
+            --ignore-gitleaks-allow --exit-code=7 . >/dev/null 2>&1 || result=$?
+          case "$result" in
+            0) printf '%s\n' 'No candidate secrets detected in the available Git history.' ;;
+            7) printf '%s\n' 'Candidate secret detected. Review and remediate privately.' >&2 ;;
+            *) printf '%s\n' 'Secret scanner did not complete. Do not treat this as a clean scan.' >&2 ;;
+          esac
+          exit "$result"
+      - name: Reject tracked ignored paths
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(git -c core.excludesFile=/dev/null ls-files -ci --exclude-standard -z | tr -cd '\000' | wc -c)
+          if (( count > 0 )); then
+            printf '%s tracked path(s) match ignore rules. Review the index privately.\n' "$count" >&2
+            exit 1
+          fi
+          printf '%s\n' 'No tracked paths match ignore rules.'
