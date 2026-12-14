@@ -1,5 +1,51 @@
+# Private coordination, agent settings, and development state.
+.local
+AGENTS.local.md
+/.atl/
+/.dateapp-local/
+/odd/tasks/
+/.claude/settings.local.json
+/.codex/*.local.toml
+/.pi/*.local.json
+/.pi/*.local.toml
+
+# Local environment values; commit templates, not live settings.
 .env
 .env.*
 !.env.example
+!.env.*.example
+
+# Credentials and code signing. Keep personal certificates in .local/.
+/secrets/
+credentials.json
+service-account.json
+*.key
+*.private.pem
+id_ed25519
+id_rsa
+*.jks
+*.keystore
+*.p12
+*.pfx
+key.properties
+*.mobileprovision
+
+# Runtime data, backups, logs, and generated build files.
+/infrastructure/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.bak
+*.dump
+*.log
+*.tmp
 /backend/target/
-/.atl/
+/scripts/**/__pycache__/
+
+# Put downloaded weights, model checkpoints, and private media/3D files
+# under .local/. Public licensed assets stay eligible for versioning.
