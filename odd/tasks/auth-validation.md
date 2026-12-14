@@ -1,6 +1,6 @@
 # DateAPP authentication validation
 
-Local branch `fix/auth-validation`; requested delivery target is `origin/develop`, not `main`. Reproduce and verify locally before delivery.
+Implemented on `fix/auth-validation`, now on local `develop`; requested delivery target is `origin/develop`, not `main`. The coordinated API, Flutter client and regression slice is `3e5c8cc` (987 authored diff lines including spec and tests). Independent/native review must resolve before publishing.
 
 ## Specs
 
@@ -13,9 +13,9 @@ Local branch `fix/auth-validation`; requested delivery target is `origin/develop
 
 ## Tasks
 
-- T1 — S1, S3–S6 · Reproduce policy mismatch; implement and test Rust enrollment rules, neutral response, and caller contract · inline; functional checks passed, review in T3 · commit pending.
-- T2 — S2, S4–S6 · Implement and test Flutter registration/login feedback and API interpretation · inline; functional checks passed, review in T3 · commit pending.
-- T3 — S5–S6 · Integrated verification, documentation and authorized develop delivery subject to native guard · in progress · commit pending.
+- T1 — S1, S3–S6 · Reproduce policy mismatch; implement and test Rust enrollment rules, neutral response, and caller contract · inline; functional checks passed, review in T3 · `3e5c8cc`.
+- T2 — S2, S4–S6 · Implement and test Flutter registration/login feedback and API interpretation · inline; functional checks passed, review in T3 · `3e5c8cc`.
+- T3 — S5–S6 · Integrated verification, documentation and authorized develop delivery subject to native guard · differential passed; independent and native review blocked by the session Git identity, no remote push · `3e5c8cc`.
 
 ## Log
 
