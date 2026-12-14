@@ -1,6 +1,6 @@
 # DateAPP
 
-A private Android-first companion for couples. The MVP is in progress; the [validation ledger](docs/validation.md) records what actually ran. See [architecture and roadmap](docs/architecture.md), the [API contract](docs/api.md), the [visual direction](docs/visual-direction.md), and the [Rust learning guide](docs/rust-guide.md).
+A private Android-first companion for couples. The MVP runs locally; see the [validation ledger](docs/validation.md) for the emulator results, remaining physical-device checks, and review limits. See [architecture and roadmap](docs/architecture.md), the [API contract](docs/api.md), the [visual direction](docs/visual-direction.md), and the [Rust learning guide](docs/rust-guide.md).
 
 ## Run the local infrastructure on Linux
 

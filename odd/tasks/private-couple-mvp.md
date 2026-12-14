@@ -22,9 +22,9 @@ Feature branch: `feat/private-couple-mvp`. Deliver in independently verifiable l
 - T3 — S3, S9 · Users, rate limits and revocable sessions · functional checks passed; independent and native review blocked by session Git identity · `aaa047c`.
 - T4 — S7–S8 · Flutter foundation, real login and secure session storage · widget/unit checks passed; independent review blocked by session Git identity; Android smoke tracked in T8 · `01e0760`.
 - T5 — S4, S7–S9 · Invitation, join, home, date and unlink · Rust and Flutter functional checks passed; independent review blocked by session Git identity · `fa7e5fb`.
-- T6 — S5, S7–S9 · Private images, profile picture and gallery · backend and Flutter automated checks passed; device smoke and independent verification remain · `9d9e4b9`.
-- T7 — S6–S9 · Opt-in location, expiry, WebSocket invalidation and MapLibre · Rust and Flutter automated checks passed; device smoke and independent verification remain · `977a859`.
-- T8 — S8–S10 · CI, integration matrix, Android flow, validation report and Rust guide · in progress · commit pending.
+- T6 — S5, S7–S9 · Private images, profile picture and gallery · backend and Flutter checks, Android photo rendering and virtual-camera send passed; physical camera/gallery chooser and independent verification remain · `9d9e4b9`.
+- T7 — S6–S9 · Opt-in location, expiry, WebSocket invalidation and MapLibre · automated checks and Android API 37 location/foreground smoke passed; independent review remains · `977a859`, `1fbf7cf`.
+- T8 — S8–S10 · CI, integration matrix, Android flow, validation report and Rust guide · local HTTP/demo/automated checks and one Android API 37 emulator plus API-client flow passed; two physical phones, native gallery chooser, hosted CI and independent reviews remain · `bb0f1bb`, `1fbf7cf`.
 
 ## Log
 
