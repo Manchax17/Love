@@ -1,0 +1,65 @@
+# DateAPP: private by default, one deployable backend
+
+DateAPP is a foreground-first Android app for two people at a time. Multiple couples share the process and database, not each other's data. This is the MVP design; consult [validation](validation.md) for observed status, and [API](api.md) for the proposed wire contract.
+
+```mermaid
+flowchart LR
+    A[Flutter: Android first] -->|HTTPS JSON and protected image bytes| B[Axum modular monolith]
+    B -->|WebSocket: invalidate only| A
+    B -->|SQLx transactions| P[(PostgreSQL)]
+    B -->|Signed private S3 requests| S[(Garage local)]
+    B --> E[In-process event channel]
+    E -. Future integration .-> F[FCM adapter]
+```
+
+## Decisions and boundaries
+
+| Decision | Reason |
+|---|---|
+| Axum handlers parse input, services own rules, SQLx owns persistence | Add a repository file only when a module has queries worth separating. Avoid generic repositories and dependency injection frameworks. |
+| Opaque access and refresh secrets | Generate each from 256 OS-random bits, persist SHA-256 digests only, and look up the active session each request. No JWT revocation lag. Access lasts 15 minutes; a rotated refresh secret has a 30-day absolute session deadline. |
+| Atomic refresh and couple transitions | Use conditional updates and stable lock ordering for two accounts. Membership, consumed invite, and disabled locations change transactionally. |
+| Authenticated image bytes instead of presigned download links | Once a couple unlinks, a new request must not retain a reusable URL granting access. Already downloaded data cannot be recalled. |
+| Re-encode decoded JPEG/PNG | Cap input, dimensions, and decode allocations; copy no metadata. Object keys are random, never supplied by clients. |
+| In-process invalidations, not data on the socket | Resolve membership and session on receipt of relevant events. Re-fetch location and pictures via authorized HTTP. Clients clear expired/disabled data; no offline coordinates cache. |
+| Explicit opt-in plus OS permission | No background service or Android background location permission. Turning sharing off deletes the point; expiry limits reads and a periodic purge removes expired rows. |
+| No external map service by default | Bundle a local map style for plotting actual authorized positions; documented tile providers can add geographic detail but see viewport requests. Enable one knowingly. |
+| Garage 2.6.0 only for local S3 | Single node, durable development volumes, signed requests and no website/admin surface exposed. Production needs managed security, encrypted backups and a tested retention policy. |
+
+## Entity relationships
+
+```mermaid
+erDiagram
+    users ||--o{ sessions : owns
+    users ||--o| couple_members : active_in
+    couples ||--|{ couple_members : contains_two
+    users ||--o{ couple_invitations : creates
+    couples ||--o{ photos : scopes
+    users ||--o{ photos : sends
+    couple_members ||--o| location_preferences : can_enable
+    couple_members ||--o| locations : shares_latest
+```
+
+| Table | Invariants and lifecycle |
+|---|---|
+| `users`, `sessions` | Random UUID IDs; unique normalized email. Session token digests are separately unique; timestamps bound access and refresh; a user deletion cascades to sessions. |
+| `couples`, `couple_members` | Each active user occupies exactly one row at most; two slots per couple enforced by a unique pair and slot check. Join creates both memberships together. Unlink removes both, never reuses an old couple ID and hides historical shared data. |
+| `couple_invitations` | Unique code digest, issuer FK, expiry and consumption. Only the logged-in recipient can accept; own code is not valid for self-pairing. |
+| `photos` | Owner FK, optional couple scope for profiles, unique private object key, indexed chronological feed. Deletion removes visibility and cleans up the object; cross-store operations cannot be a database transaction. |
+| `locations`, `location_preferences` | One row per active member per table. Disable and unlink remove coordinates. Coordinate constraints and latest-only updates; reads filter by expiry even before physical purge. |
+| `memories`, `notifications`, `device_tokens` | No speculative migration. Extend by couple-scoped memories and a notification adapter once a consumer exists. |
+
+## Technical risks before using real personal data
+
+- The API can read images and coordinates. This is **not end-to-end encrypted**. Password verifiers and session digests are not decryptable credentials. Local storage volumes are not application-encrypted. Limit host access; real use requires HTTPS/WSS, encrypted storage and backups, isolation, monitoring, and retention policies.
+- Loopback HTTP is for Linux development with synthetic accounts only. For physical devices prefer `adb reverse`; never publish database or object ports. A production TLS terminator must not put credentials or resource payloads in access logs.
+- Concurrency: exercise racing accepts, refresh, unlink, and opt-out. A committed opt-out stops new authorized reads, not responses already delivered or already in flight.
+- Deletion across SQL and S3 must fail visibly or use a durable cleanup path. Verify behavior on object-store outages before inviting real users.
+
+## Roadmap
+
+1. Health, database migrations, and local storage; then registration and revocable sessions.
+2. Flutter shell and authentication; then link, relationship date, and shared home.
+3. Photo upload, private view, gallery and profile picture; then opt-in location, map and invalidations.
+4. Validate with PostgreSQL and S3, including two unrelated couples; run Android on emulator and two devices if available.
+5. Later: calendar and memories, authenticated push, iOS device tests, and platform-specific opt-in background location only if the battery, retention, and platform restrictions justify it.
