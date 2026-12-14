@@ -31,10 +31,12 @@ pub fn app(pool: PgPool) -> Router {
             get(|| async {
                 let mut api = Api::openapi();
                 api.merge(modules::auth::Doc::openapi());
+                api.merge(modules::couples::Doc::openapi());
                 Json(api)
             }),
         )
         .merge(modules::auth::router())
+        .merge(modules::couples::router())
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),

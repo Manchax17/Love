@@ -1,0 +1,90 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../app/theme.dart';
+import '../../core/date_api.dart';
+import '../../core/session.dart';
+
+class ProfilePage extends ConsumerStatefulWidget {
+  const ProfilePage({super.key});
+
+  @override
+  ConsumerState<ProfilePage> createState() => _ProfilePageState();
+}
+
+class _ProfilePageState extends ConsumerState<ProfilePage> {
+  final _name = TextEditingController();
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _name.text =
+        ref.read(sessionProvider).value?['display_name'] as String? ?? '';
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _act(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(safeError(error))));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final profile = ref.watch(sessionProvider).value;
+    final session = ref.read(sessionProvider.notifier);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Profile')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(AlbumStyle.frame),
+          children: [
+            Text(
+              profile?['email'] as String? ?? '',
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+            const SizedBox(height: AlbumStyle.gap),
+            TextField(
+              controller: _name,
+              maxLength: 80,
+              decoration: const InputDecoration(labelText: 'Display name'),
+            ),
+            FilledButton(
+              onPressed: _busy
+                  ? null
+                  : () => _act(() async {
+                      await session.rename(_name.text);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Name saved.')),
+                        );
+                      }
+                    }),
+              child: const Text('Save name'),
+            ),
+            const SizedBox(height: AlbumStyle.frame),
+            OutlinedButton(
+              onPressed: _busy ? null : () => _act(session.signOut),
+              child: const Text('Sign out'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

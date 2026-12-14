@@ -21,6 +21,10 @@ impl ApiError {
     pub fn unauthorized() -> Self {
         Self(StatusCode::UNAUTHORIZED, "unauthorized")
     }
+
+    pub fn not_found() -> Self {
+        Self(StatusCode::NOT_FOUND, "not_found")
+    }
 }
 
 impl From<sqlx::Error> for ApiError {

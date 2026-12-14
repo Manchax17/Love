@@ -1,5 +1,5 @@
-mod credentials;
-mod service;
+pub(super) mod credentials;
+pub(super) mod service;
 
 use axum::{
     Json, Router,
@@ -295,9 +295,13 @@ async fn delete_account(
     if !credentials::verify_password(input.password, hash).await? {
         return Err(ApiError::unauthorized());
     }
+    let mut tx = pool.begin().await?;
+    super::couples::service::lock_user(&mut tx, user).await?;
+    super::couples::service::end_for(&mut tx, user).await?;
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

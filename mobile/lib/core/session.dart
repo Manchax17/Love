@@ -26,6 +26,15 @@ class SessionController extends AsyncNotifier<JsonMap?> {
     await signIn(email, password);
   }
 
+  Future<void> rename(String name) async {
+    final response = await _api.request<JsonMap>(
+      '/v1/me',
+      method: 'PATCH',
+      data: {'display_name': name},
+    );
+    state = AsyncData(response.data!);
+  }
+
   Future<void> signOut() async {
     await _api.signOut();
     state = const AsyncData(null);

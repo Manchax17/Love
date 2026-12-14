@@ -47,7 +47,7 @@ impl Tokens {
     }
 }
 
-pub async fn issue(pool: &PgPool, user: Uuid) -> Result<Tokens, ApiError> {
+pub(super) async fn issue(pool: &PgPool, user: Uuid) -> Result<Tokens, ApiError> {
     let tokens = Tokens::new()?;
     sqlx::query(
         "INSERT INTO sessions (user_id, access_hash, refresh_hash, access_expires_at, expires_at)
@@ -61,7 +61,7 @@ pub async fn issue(pool: &PgPool, user: Uuid) -> Result<Tokens, ApiError> {
     Ok(tokens)
 }
 
-pub async fn rotate(pool: &PgPool, refresh_token: &str) -> Result<Tokens, ApiError> {
+pub(super) async fn rotate(pool: &PgPool, refresh_token: &str) -> Result<Tokens, ApiError> {
     let current = credentials::token_digest(refresh_token)?;
     let mut tokens = Tokens::new()?;
     tokens.expires_in = sqlx::query_scalar::<_, i32>(

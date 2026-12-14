@@ -10,9 +10,9 @@ The table is the implementation target. The running server serves the implemente
 | `POST /v1/auth/refresh` | `{refresh_token}` → rotate it and return the same token envelope. |
 | `POST /v1/auth/logout` | `{refresh_token}` → `204`, revoke the session even when the access token expires. |
 | `GET`, `PATCH`, `DELETE /v1/me` | Read, update `{display_name}`, or erase the authenticated account after confirming `{password}`. |
-| `POST /v1/couple/invitations` | Generate a short-lived single-use invitation → `{code,expires_at}`. |
-| `POST /v1/couple/accept` | Accept explicitly with `{code}` to create both memberships. |
-| `GET`, `PATCH`, `DELETE /v1/couple` | Read partner/profile and date; set `{started_on}`; or unlink both accounts. |
+| `POST /v1/couple/invitations` | Generate a case-sensitive, single-use invitation valid for 15 minutes → `201 {code,expires_at}`. A new code replaces the caller's previous one. |
+| `POST /v1/couple/accept` | Accept explicitly with `{code}` to create both memberships. Expired or consumed codes return `404`. One account cannot accept its own code or join another active couple. |
+| `GET`, `PATCH`, `DELETE /v1/couple` | Read `{id,started_on,days_together,partner:{id,display_name}}`; set `{started_on}` (no future date); or unlink both accounts. Without an active couple return `404`. Partner email is never included. |
 | `POST`, `GET /v1/photos` | Upload a JPEG or PNG binary body; list a descending page of metadata. |
 | `GET`, `DELETE /v1/photos/{id}` | Download JPEG bytes without caching, or remove an owned photo. Other couples receive `404`. |
 | `PUT /v1/me/avatar`, `GET /v1/users/{id}/avatar` | Upload a private profile image; read only the caller's or current partner's image. |

@@ -44,7 +44,7 @@ erDiagram
 |---|---|
 | `users`, `sessions` | Random UUID IDs; unique normalized email. Session token digests are separately unique; timestamps bound access and refresh; a user deletion cascades to sessions. |
 | `couples`, `couple_members` | Each active user occupies exactly one row at most; two slots per couple enforced by a unique pair and slot check. Join creates both memberships together. Unlink removes both, never reuses an old couple ID and hides historical shared data. |
-| `couple_invitations` | Unique code digest, issuer FK, expiry and consumption. Only the logged-in recipient can accept; own code is not valid for self-pairing. |
+| `couple_invitations` | Unique code digest, one invite per issuer, expiry and transactional consumption. Possession of a code and a distinct signed-in account are required; invite codes are not bound to a recipient email. |
 | `photos` | Owner FK, optional couple scope for profiles, unique private object key, indexed chronological feed. Deletion removes visibility and cleans up the object; cross-store operations cannot be a database transaction. |
 | `locations`, `location_preferences` | One row per active member per table. Disable and unlink remove coordinates. Coordinate constraints and latest-only updates; reads filter by expiry even before physical purge. |
 | `memories`, `notifications`, `device_tokens` | No speculative migration. Extend by couple-scoped memories and a notification adapter once a consumer exists. |

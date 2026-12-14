@@ -15,6 +15,8 @@ This ledger distinguishes observed evidence from planned checks. No physical dev
 
 | Flutter foundation | The initial welcome test failed on the generated counter screen (RED). Three analyzer style lints were corrected without changing rules. `dart format --output=none --set-exit-if-changed .`, `flutter analyze`, and `flutter test` then exited 0 with 2 tests passed. Tests exercise the welcome/sign-in entry and verify client renewal serialization and logout storage cleanup with a test-only Dio double. They do not prove a live device flow. The Android build and device smoke are tracked separately. |
 
+| Pairing and album | RED: the two new HTTP tests failed on `404` for absent invitation routes. Initial Clippy run detected three overly broad visibilities and the Flutter analyzer flagged an unused refresh result; fixes preserved the checks. GREEN: seven Rust integration tests passed, including single-use codes, concurrent acceptance, partner/profile isolation, date updates, unlink and account deletion releasing the survivor. Flutter formatting/analyzer and three tests passed, including rendering a real zero-day count with a test-only fixture. Live two-device testing and independent review remain open. |
+
 ## Check matrix still to run
 
 - Verify signed S3 writes and reads through the application using the local bucket; unsigned listing has already been denied.

@@ -6,6 +6,8 @@ import 'app/theme.dart';
 import 'core/date_api.dart';
 import 'core/session.dart';
 import 'features/auth/auth_pages.dart';
+import 'features/couple/couple_page.dart';
+import 'features/profile/profile_page.dart';
 
 void main() => runApp(const MyApp());
 
@@ -46,7 +48,14 @@ final _routerProvider = Provider<GoRouter>((ref) {
         path: '/register',
         builder: (_, _) => const AuthPage(registration: true),
       ),
-      GoRoute(path: '/home', builder: (_, _) => const _AccountHome()),
+      ShellRoute(
+        builder: (context, state, child) =>
+            _AlbumShell(path: state.matchedLocation, child: child),
+        routes: [
+          GoRoute(path: '/home', builder: (_, _) => const CouplePage()),
+          GoRoute(path: '/profile', builder: (_, _) => const ProfilePage()),
+        ],
+      ),
     ],
   );
   ref.listen(sessionProvider, (_, _) => router.refresh());
@@ -103,42 +112,25 @@ class _BootPage extends ConsumerWidget {
   }
 }
 
-class _AccountHome extends ConsumerWidget {
-  const _AccountHome();
+class _AlbumShell extends StatelessWidget {
+  const _AlbumShell({required this.path, required this.child});
+  final String path;
+  final Widget child;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final profile = ref.watch(sessionProvider).value;
-    return Scaffold(
-      appBar: AppBar(title: const Text('Your private space')),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(AlbumStyle.frame),
-          children: [
-            Text(
-              'Hello, ${profile?['display_name'] ?? ''}',
-              style: Theme.of(context).textTheme.headlineMedium,
-            ),
-            const SizedBox(height: AlbumStyle.gap),
-            const Text('You are signed in to your own account.'),
-            const SizedBox(height: AlbumStyle.frame),
-            OutlinedButton(
-              onPressed: () async {
-                try {
-                  await ref.read(sessionProvider.notifier).signOut();
-                } catch (error) {
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(
-                      context,
-                    ).showSnackBar(SnackBar(content: Text(safeError(error))));
-                  }
-                }
-              },
-              child: const Text('Sign out'),
-            ),
-          ],
+  Widget build(BuildContext context) => Scaffold(
+    body: child,
+    bottomNavigationBar: NavigationBar(
+      selectedIndex: path == '/profile' ? 1 : 0,
+      onDestinationSelected: (index) =>
+          context.go(index == 0 ? '/home' : '/profile'),
+      destinations: const [
+        NavigationDestination(icon: Icon(Icons.favorite_border), label: 'Home'),
+        NavigationDestination(
+          icon: Icon(Icons.person_outline),
+          label: 'Profile',
         ),
-      ),
-    );
-  }
+      ],
+    ),
+  );
 }

@@ -274,3 +274,166 @@ async fn repeated_login_attempts_are_throttled_per_account(pool: PgPool) {
         (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
     );
 }
+
+async fn create_account(api: &Router, email: &str, name: &str) -> String {
+    assert_eq!(
+        call(
+            api,
+            Method::POST,
+            "/v1/auth/register",
+            json!({"email":email,"password":PASSWORD,"display_name":name}),
+            None
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (status, tokens) = call(
+        api,
+        Method::POST,
+        "/v1/auth/login",
+        json!({"email":email,"password":PASSWORD}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tokens["access_token"]
+        .as_str()
+        .expect("access token")
+        .to_owned()
+}
+
+async fn invite(api: &Router, token: &str) -> Value {
+    let (status, body) = call(
+        api,
+        Method::POST,
+        "/v1/couple/invitations",
+        Value::Null,
+        Some(token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(body["expires_at"].is_string());
+    assert!(body["code"].is_string());
+    json!({"code":body["code"]})
+}
+
+#[sqlx::test]
+async fn pairing_is_private_one_time_and_revocable(pool: PgPool) {
+    let api = app(pool);
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    let ask =
+        async |token: &str| call(&api, Method::GET, "/v1/couple", Value::Null, Some(token)).await;
+    let code = invite(&api, &a).await;
+    assert_eq!(
+        ask(&a).await,
+        (StatusCode::NOT_FOUND, json!({"error":"not_found"}))
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            code.clone(),
+            Some(&a)
+        )
+        .await,
+        (StatusCode::CONFLICT, json!({"error":"self_invitation"}))
+    );
+    let (status, pair) = call(
+        &api,
+        Method::POST,
+        "/v1/couple/accept",
+        code.clone(),
+        Some(&b),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(pair["partner"]["display_name"], "Alex");
+    assert!(pair["partner"].get("email").is_none());
+    assert_eq!(
+        call(&api, Method::POST, "/v1/couple/accept", code, Some(&c)).await,
+        (StatusCode::NOT_FOUND, json!({"error":"not_found"}))
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/invitations",
+            Value::Null,
+            Some(&b)
+        )
+        .await,
+        (StatusCode::CONFLICT, json!({"error":"already_paired"}))
+    );
+    assert_eq!(ask(&c).await.0, StatusCode::NOT_FOUND);
+    let (status, own_pair) = call(
+        &api,
+        Method::PATCH,
+        "/v1/couple",
+        json!({"started_on":"2024-02-29"}),
+        Some(&a),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own_pair["partner"]["display_name"], "Blair");
+    assert_eq!(own_pair["started_on"], "2024-02-29");
+    assert!(own_pair["days_together"].as_i64().unwrap_or(-1) >= 0);
+    assert_eq!(ask(&b).await.1["started_on"], "2024-02-29");
+    assert_eq!(
+        call(&api, Method::DELETE, "/v1/couple", Value::Null, Some(&a)).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(ask(&a).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ask(&b).await.0, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn concurrent_accept_has_one_winner_and_deleting_issuer_releases_survivor(pool: PgPool) {
+    let api = app(pool);
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    let code = invite(&api, &a).await;
+    let (first, second) = tokio::join!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            code.clone(),
+            Some(&b)
+        ),
+        call(&api, Method::POST, "/v1/couple/accept", code, Some(&c)),
+    );
+    let (winner, rejected) = if first.0 == StatusCode::CREATED {
+        (&b, second)
+    } else {
+        assert_eq!(second.0, StatusCode::CREATED);
+        (&c, first)
+    };
+    assert_eq!(
+        rejected,
+        (StatusCode::NOT_FOUND, json!({"error":"not_found"}))
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::DELETE,
+            "/v1/me",
+            json!({"password":PASSWORD}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&api, Method::GET, "/v1/couple", Value::Null, Some(winner))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    invite(&api, winner).await;
+}
