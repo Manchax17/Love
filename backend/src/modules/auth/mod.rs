@@ -1,4 +1,5 @@
 pub(super) mod credentials;
+mod password_policy;
 pub(super) mod service;
 
 use axum::{
@@ -21,6 +22,8 @@ use crate::error::ApiError;
 struct Register {
     email: String,
     password: String,
+    #[schema(required = true)]
+    password_confirmation: Option<String>,
     display_name: String,
 }
 
@@ -149,33 +152,34 @@ fn display_name(value: &str) -> Result<&str, ApiError> {
 }
 
 #[utoipa::path(post, path = "/v1/auth/register", request_body = Register,
-    responses((status = 201, body = Profile), (status = 409), (status = 422), (status = 429)))]
+    responses((status = 204, description = "Registration request processed"),
+        (status = 422, body = crate::error::ErrorBody), (status = 429, body = crate::error::ErrorBody),
+        (status = 500, body = crate::error::ErrorBody)))]
 async fn register(
     State(pool): State<PgPool>,
     Json(input): Json<Register>,
-) -> Result<(StatusCode, Json<Profile>), ApiError> {
-    let email = normalize_email(&input.email)?;
+) -> Result<StatusCode, ApiError> {
+    let email = normalize_email(&input.email)
+        .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "invalid_email"))?;
     let name = display_name(&input.display_name)?;
-    if input.password.chars().count() < 12 || input.password.len() > 128 {
-        return Err(ApiError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_credentials",
-        ));
-    }
+    password_policy::validate_registration(
+        &input.password,
+        input.password_confirmation.as_deref(),
+    )?;
     service::limit(&pool, "register", 12).await?;
     service::clean_limits(&pool).await?;
+    // Take the same hashing and insert path whether or not the address already exists.
     let password_hash = credentials::hash_password(input.password).await?;
-    let row = sqlx::query_as::<_, Profile>(
+    sqlx::query(
         "INSERT INTO users (email, display_name, password_hash) VALUES ($1, $2, $3)
-         ON CONFLICT (email) DO NOTHING RETURNING id, email, display_name",
+         ON CONFLICT (email) DO NOTHING",
     )
     .bind(email)
     .bind(name)
     .bind(password_hash)
-    .fetch_optional(&pool)
-    .await?
-    .ok_or(ApiError(StatusCode::CONFLICT, "email_registered"))?;
-    Ok((StatusCode::CREATED, Json(row)))
+    .execute(&pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(post, path = "/v1/auth/login", request_body = Login,
@@ -185,7 +189,7 @@ async fn login(
     Json(input): Json<Login>,
 ) -> Result<Json<Tokens>, ApiError> {
     let email = normalize_email(&input.email)?;
-    if input.password.is_empty() || input.password.len() > 128 {
+    if !password_policy::can_verify(&input.password) {
         return Err(ApiError::unauthorized());
     }
     service::limit(&pool, "login", 60).await?;
@@ -277,7 +281,7 @@ async fn delete_account(
 ) -> Result<StatusCode, ApiError> {
     let pool = state.pool.clone();
     service::limit(&pool, &format!("delete-account:{user}"), 5).await?;
-    if input.password.is_empty() || input.password.len() > 128 {
+    if !password_policy::can_verify(&input.password) {
         return Err(ApiError::unauthorized());
     }
     let hash = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")

@@ -44,7 +44,7 @@ def run_demo():
         assert call('GET', '/health', 200) == {'status': 'ok'}
         for name in ('Demo Alex', 'Demo Blair'):
             credentials = {'email': f'{name.lower().replace(" ", "-")}-{suffix}@example.test', 'password': secrets.token_urlsafe(21)}
-            call('POST', '/v1/auth/register', 201, data={**credentials, 'display_name': name})
+            call('POST', '/v1/auth/register', 204, data={**credentials, 'display_name': name, 'password_confirmation': credentials['password']})
             accounts.append(credentials)
         alex, blair = map(login, accounts)
         a = alex['access_token']

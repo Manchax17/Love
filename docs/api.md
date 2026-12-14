@@ -5,7 +5,7 @@ The table is the implementation target. The running server serves the implemente
 | Method and path | Contract |
 |---|---|
 | `GET /health` | `200 {"status":"ok"}` when PostgreSQL responds, `503 {"error":"unavailable"}` otherwise. No infrastructure details. |
-| `POST /v1/auth/register` | `{email,password,display_name}` → `201 {id,email,display_name}`. |
+| `POST /v1/auth/register` | `{email,password,password_confirmation,display_name}` → empty `204` both for a newly enrolled account and an already registered email. Submit login separately; registration does not reveal account existence. |
 | `POST /v1/auth/login` | `{email,password}` → `200 {access_token,refresh_token,expires_in}`. |
 | `POST /v1/auth/refresh` | `{refresh_token}` → rotate it and return the same token envelope. |
 | `POST /v1/auth/logout` | `{refresh_token}` → `204`, revoke the session even when the access token expires. |
@@ -21,6 +21,6 @@ The table is the implementation target. The running server serves the implemente
 | `PUT /v1/location` | `{latitude,longitude}` → replace latest point; requires consent and an active couple. |
 | `GET /v1/events` (WebSocket) | Bearer authentication at upgrade and before each event, plus periodic expiry checks. A frame such as `{"type":"invalidate","resource":"location"}` instructs the client to re-fetch; no coordinates, user IDs, or photos travel in a frame. `all`, `couple`, `photos` and `location` are the current resource keys. |
 
-Registration requires a password of at least 12 characters and at most 128 UTF-8 bytes. Login allows five attempts per normalized account per minute, including incorrect attempts, plus a service-wide limit. Unauthorized login does not distinguish an unknown account from a wrong password. Login and refresh return secrets once and are not cacheable. Use the latest refresh secret for logout; the same logout request is safe to repeat.
+Registration accepts 15–128 Unicode code points, preserves spaces, requires an exact confirmation, and rejects a small local blocklist of commonly guessed full values. A `422` has one of `invalid_display_name`, `invalid_email`, `password_too_short`, `password_too_long`, `password_blocklisted`, or `password_confirmation_mismatch`. Existing passwords do not need to meet the new enrollment minimum. Login allows five attempts per normalized account per minute, including incorrect attempts, plus a service-wide limit. Unauthorized login does not distinguish an unknown account from a wrong password. Login and refresh return secrets once and are not cacheable. Use the latest refresh secret for logout; the same logout request is safe to repeat.
 
 Errors use `{"error":"<stable_code>"}` except protocol errors deliberately handled by framework extractors. Prefer `401` for invalid or expired credentials, `404` to avoid leaking someone else's resource, `409` for membership conflicts, `422` for invalid domain input, and `429` for throttled operations.

@@ -43,10 +43,20 @@ class DateApi {
 
   Uri get origin => Uri.parse(_http.options.baseUrl);
 
-  Future<void> register(String email, String password, String name) async {
-    await _http.post<JsonMap>(
+  Future<void> register({
+    required String email,
+    required String password,
+    required String confirmation,
+    required String displayName,
+  }) async {
+    await _http.post<void>(
       '/v1/auth/register',
-      data: {'email': email, 'password': password, 'display_name': name},
+      data: {
+        'email': email,
+        'password': password,
+        'password_confirmation': confirmation,
+        'display_name': displayName,
+      },
     );
   }
 

@@ -21,11 +21,6 @@ class SessionController extends AsyncNotifier<JsonMap?> {
     state = AsyncData(await _api.signIn(email, password));
   }
 
-  Future<void> register(String email, String password, String name) async {
-    await _api.register(email, password, name);
-    await signIn(email, password);
-  }
-
   Future<void> rename(String name) async {
     final response = await _api.request<JsonMap>(
       '/v1/me',

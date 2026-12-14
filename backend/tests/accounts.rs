@@ -34,28 +34,19 @@ async fn call(
     let body = to_bytes(response.into_body(), 8192)
         .await
         .expect("short body");
+    if status == StatusCode::NO_CONTENT {
+        assert!(body.is_empty());
+    }
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
 const PASSWORD: &str = "sample-only-passphrase";
 const EMAIL: &str = "alex@example.test";
 
-async fn register(api: &Router) -> Value {
-    let (status, body) = call(
-        api,
-        Method::POST,
-        "/v1/auth/register",
-        json!({"email":" Alex@example.test ","password":PASSWORD,"display_name":"Alex"}),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body["email"], EMAIL);
-    assert_eq!(body["display_name"], "Alex");
-    assert!(body["id"].is_string());
-    assert!(body.get("password").is_none());
-    assert!(body.get("password_hash").is_none());
-    body
+async fn register(api: &Router) {
+    assert_eq!(call(api, Method::POST, "/v1/auth/register",
+        json!({"email":" Alex@example.test ","password":PASSWORD,"password_confirmation":PASSWORD,"display_name":"Alex"}), None).await,
+        (StatusCode::NO_CONTENT, Value::Null));
 }
 
 async fn login(api: &Router) -> Value {
@@ -85,22 +76,24 @@ async fn validates_registration_and_manages_only_own_profile(pool: PgPool) {
             &api,
             Method::POST,
             "/v1/auth/register",
-            json!({"email":EMAIL,"password":"short","display_name":"Alex"}),
+            json!({"email":EMAIL,"password":"short","password_confirmation":"short","display_name":"Alex"}),
             None
         )
         .await,
         (
             StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"error":"invalid_credentials"})
+            json!({"error":"password_too_short"})
         )
     );
-    let account = register(&api).await;
+    register(&api).await;
     let tokens = login(&api).await;
     let token = tokens["access_token"].as_str().expect("access token");
-    assert_eq!(
-        call(&api, Method::GET, "/v1/me", Value::Null, Some(token)).await,
-        (StatusCode::OK, account.clone())
-    );
+    let (status, account) = call(&api, Method::GET, "/v1/me", Value::Null, Some(token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(account["email"], EMAIL);
+    assert_eq!(account["display_name"], "Alex");
+    assert!(account["id"].is_string());
+    assert!(account.get("password").is_none() && account.get("password_hash").is_none());
     let mut renamed = account;
     renamed["display_name"] = json!("Alex Renamed");
     assert_eq!(
@@ -154,6 +147,170 @@ async fn validates_registration_and_manages_only_own_profile(pool: PgPool) {
         .0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[sqlx::test]
+async fn registration_password_policy_matches_shared_vectors(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../fixtures/registration_passwords.json"))
+            .expect("policy cases");
+    for (index, case) in cases.iter().enumerate() {
+        let password = case["unit"]
+            .as_str()
+            .expect("password unit")
+            .repeat(case["repeat"].as_u64().expect("repeat count") as usize);
+        let email = format!("policy-{index}@example.test");
+        let result = call(&api, Method::POST, "/v1/auth/register", json!({
+            "email":email,"display_name":"Policy test","password":password,"password_confirmation":password
+        }), None).await;
+        let login = call(
+            &api,
+            Method::POST,
+            "/v1/auth/login",
+            json!({"email":email,"password":password}),
+            None,
+        )
+        .await;
+        let error = case["length_error"]
+            .as_str()
+            .or_else(|| case["server_error"].as_str());
+        if let Some(expected) = error {
+            assert_eq!(
+                result,
+                (StatusCode::UNPROCESSABLE_ENTITY, json!({"error":expected})),
+                "{}",
+                case["case"]
+            );
+            assert_eq!(
+                login,
+                (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
+            );
+        } else {
+            assert_eq!(
+                result,
+                (StatusCode::NO_CONTENT, Value::Null),
+                "{}",
+                case["case"]
+            );
+            assert_eq!(login.0, StatusCode::OK);
+            assert_eq!(
+                call(
+                    &api,
+                    Method::DELETE,
+                    "/v1/me",
+                    json!({"password":password}),
+                    login.1["access_token"].as_str()
+                )
+                .await,
+                (StatusCode::NO_CONTENT, Value::Null)
+            );
+        }
+    }
+}
+
+#[sqlx::test]
+async fn registration_fields_are_actionable_and_repeat_submission_is_neutral(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let submit = async |payload| call(&api, Method::POST, "/v1/auth/register", payload, None).await;
+    let payload = json!({"email":EMAIL,"display_name":"Alex","password":PASSWORD,"password_confirmation":PASSWORD});
+    for (field, invalid, code) in [
+        ("display_name", " ", "invalid_display_name"),
+        ("email", "alex@", "invalid_email"),
+        (
+            "password_confirmation",
+            "different-passphrase",
+            "password_confirmation_mismatch",
+        ),
+    ] {
+        let mut attempt = payload.clone();
+        attempt[field] = json!(invalid);
+        assert_eq!(
+            submit(attempt).await,
+            (StatusCode::UNPROCESSABLE_ENTITY, json!({"error":code}))
+        );
+    }
+    let mut missing = payload.clone();
+    missing
+        .as_object_mut()
+        .expect("payload")
+        .remove("password_confirmation");
+    assert_eq!(
+        submit(missing).await,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error":"password_confirmation_mismatch"})
+        )
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/auth/login",
+            json!({"email":EMAIL,"password":PASSWORD}),
+            None
+        )
+        .await,
+        (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
+    );
+    let first = submit(payload.clone()).await;
+    let mut duplicate = payload;
+    duplicate["display_name"] = json!("Replacement");
+    duplicate["password"] = json!("different-passphrase");
+    duplicate["password_confirmation"] = duplicate["password"].clone();
+    assert_eq!(first, (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(submit(duplicate).await, first);
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/auth/login",
+            json!({"email":EMAIL,"password":"different-passphrase"}),
+            None
+        )
+        .await,
+        (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
+    );
+    let original = login(&api).await;
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/v1/me",
+            Value::Null,
+            original["access_token"].as_str()
+        )
+        .await
+        .1["display_name"],
+        "Alex"
+    );
+}
+
+#[sqlx::test]
+async fn legacy_short_password_can_still_authenticate(pool: PgPool) {
+    use argon2::{Argon2, password_hash::PasswordHasher};
+    let old = "legacy-demo12";
+    let hash = Argon2::default()
+        .hash_password(old.as_bytes())
+        .expect("legacy test hash")
+        .to_string();
+    sqlx::query("INSERT INTO users (email, display_name, password_hash) VALUES ($1, 'Legacy', $2)")
+        .bind(EMAIL)
+        .bind(hash)
+        .execute(&pool)
+        .await
+        .expect("seed prior account");
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let result = call(
+        &api,
+        Method::POST,
+        "/v1/auth/login",
+        json!({"email":EMAIL,"password":old}),
+        None,
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::OK);
+    assert!(result.1["access_token"].is_string());
 }
 
 #[sqlx::test]
@@ -281,12 +438,12 @@ async fn create_account(api: &Router, email: &str, name: &str) -> String {
             api,
             Method::POST,
             "/v1/auth/register",
-            json!({"email":email,"password":PASSWORD,"display_name":name}),
+            json!({"email":email,"password":PASSWORD,"password_confirmation":PASSWORD,"display_name":name}),
             None
         )
         .await
         .0,
-        StatusCode::CREATED
+        StatusCode::NO_CONTENT
     );
     let (status, tokens) = call(
         api,

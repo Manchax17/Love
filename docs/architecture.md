@@ -53,7 +53,7 @@ erDiagram
 
 - The API can read images and coordinates. This is **not end-to-end encrypted**. Password verifiers and session digests are not decryptable credentials. Local storage volumes are not application-encrypted. Limit host access; real use requires HTTPS/WSS, encrypted storage and backups, isolation, monitoring, and retention policies.
 - Loopback HTTP is for Linux development with synthetic accounts only. For physical devices prefer `adb reverse`; never publish database or object ports. A production TLS terminator must not put credentials or resource payloads in access logs.
-- Authentication controls use account and service-wide fixed windows. These limits suit a private pilot; a production TLS proxy also needs network-aware abuse protection. Registration does not verify email ownership, and a duplicate-registration status reveals that an address is registered.
+- Authentication controls use account and service-wide fixed windows. These limits suit a private pilot; a production TLS proxy also needs network-aware abuse protection. Registration does not verify email ownership; fresh and duplicate registrations have the same empty response and follow the same hashing path. This does not promise indistinguishable database timing or substitute for verified email ownership.
 - Concurrency: exercise racing accepts, refresh, unlink, and opt-out. A committed opt-out stops new authorized reads, not responses already delivered or already in flight.
 - Deletion across SQL and S3 uses a durable cleanup table. Verify backlog alerting and prolonged object-store failure before inviting real users. Unlink hides the prior album; account deletion removes that user's photos and schedules their private objects for cleanup.
 
