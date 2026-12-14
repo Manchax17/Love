@@ -36,7 +36,7 @@ pub async fn lock_user(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiErr
     Ok(())
 }
 
-pub async fn end_for(conn: &mut PgConnection, user: Uuid) -> Result<bool, ApiError> {
+pub async fn end_for(conn: &mut PgConnection, user: Uuid) -> Result<Vec<Uuid>, ApiError> {
     let couple: Option<Uuid> = sqlx::query_scalar(
         "UPDATE couples SET ended_at = now(), updated_at = now() WHERE ended_at IS NULL
          AND id = (SELECT couple_id FROM couple_members WHERE user_id = $1) RETURNING id",
@@ -45,12 +45,14 @@ pub async fn end_for(conn: &mut PgConnection, user: Uuid) -> Result<bool, ApiErr
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(couple) = couple {
-        sqlx::query("DELETE FROM couple_members WHERE couple_id = $1")
-            .bind(couple)
-            .execute(conn)
-            .await?;
+        return Ok(sqlx::query_scalar(
+            "DELETE FROM couple_members WHERE couple_id = $1 RETURNING user_id",
+        )
+        .bind(couple)
+        .fetch_all(conn)
+        .await?);
     }
-    Ok(couple.is_some())
+    Ok(Vec::new())
 }
 
 pub async fn ensure_unpaired(conn: &mut PgConnection, users: &[Uuid]) -> Result<(), ApiError> {

@@ -21,9 +21,9 @@ flowchart LR
 | Atomic refresh and couple transitions | Use conditional updates and stable lock ordering for two accounts. Membership, consumed invite, and disabled locations change transactionally. |
 | Authenticated image bytes instead of presigned download links | Once a couple unlinks, a new request must not retain a reusable URL granting access. Already downloaded data cannot be recalled. |
 | Re-encode decoded JPEG/PNG | Cap input, dimensions, and decode allocations; copy no metadata. Object keys are random, never supplied by clients. |
-| In-process invalidations, not data on the socket | Resolve membership and session on receipt of relevant events. Re-fetch location and pictures via authorized HTTP. Clients clear expired/disabled data; no offline coordinates cache. |
+| In-process invalidations, not data on the socket | Recheck session and audience on each event; close expired sessions through a heartbeat. Mobile refreshes authorized data and shows gallery updates inside the foreground app. The local event boundary can gain an FCM adapter later; there are no device tokens, external messages or push promises. |
 | Explicit opt-in plus OS permission | No background service or Android background location permission. Turning sharing off deletes the point; expiry limits reads and a periodic purge removes expired rows. |
-| No external map service by default | Bundle a local map style for plotting actual authorized positions; documented tile providers can add geographic detail but see viewport requests. Enable one knowingly. |
+| No external map service by default | Bundle a local map style for plotting actual authorized positions; documented tile providers can add geographic detail but see viewport requests. Enable one knowingly. The initial Natural Earth style offers land and water, not addresses or street detail. |
 | Garage 2.6.0 only for local S3 | Single node, durable development volumes, signed requests and no website/admin surface exposed. Production needs managed security, encrypted backups and a tested retention policy. |
 
 ## Entity relationships

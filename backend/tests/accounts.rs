@@ -75,7 +75,7 @@ async fn login(api: &Router) -> Value {
 
 #[sqlx::test]
 async fn validates_registration_and_manages_only_own_profile(pool: PgPool) {
-    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     assert_eq!(
         call(&api, Method::GET, "/v1/me", Value::Null, None).await,
         (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}))
@@ -158,7 +158,7 @@ async fn validates_registration_and_manages_only_own_profile(pool: PgPool) {
 
 #[sqlx::test]
 async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
-    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     register(&api).await;
     let tokens = login(&api).await;
     let refresh = json!({"refresh_token":tokens["refresh_token"]});
@@ -233,7 +233,7 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
 
 #[sqlx::test]
 async fn repeated_login_attempts_are_throttled_per_account(pool: PgPool) {
-    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     register(&api).await;
     for _ in 0..5 {
         assert_eq!(
@@ -320,7 +320,7 @@ async fn invite(api: &Router, token: &str) -> Value {
 
 #[sqlx::test]
 async fn pairing_is_private_one_time_and_revocable(pool: PgPool) {
-    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
     let b = create_account(&api, "b@example.test", "Blair").await;
     let c = create_account(&api, "c@example.test", "Casey").await;
@@ -392,7 +392,7 @@ async fn pairing_is_private_one_time_and_revocable(pool: PgPool) {
 
 #[sqlx::test]
 async fn concurrent_accept_has_one_winner_and_deleting_issuer_releases_survivor(pool: PgPool) {
-    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
     let b = create_account(&api, "b@example.test", "Blair").await;
     let c = create_account(&api, "c@example.test", "Casey").await;
@@ -474,7 +474,7 @@ async fn image_call(
 
 #[sqlx::test]
 async fn photos_use_private_storage_and_remove_gps_metadata(pool: PgPool) {
-    let api = app(AppState::from_env(pool).expect("test S3 configuration"));
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
     let b = create_account(&api, "b@example.test", "Blair").await;
     let c = create_account(&api, "c@example.test", "Casey").await;
@@ -554,4 +554,247 @@ async fn photos_use_private_storage_and_remove_gps_metadata(pool: PgPool) {
             .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[sqlx::test]
+async fn location_requires_consent_and_never_crosses_couples(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    let d = create_account(&api, "d@example.test", "Drew").await;
+    for (owner, partner) in [(&a, &b), (&c, &d)] {
+        assert_eq!(
+            call(
+                &api,
+                Method::POST,
+                "/v1/couple/accept",
+                invite(&api, owner).await,
+                Some(partner)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+    }
+    let put = async |token: &str, point| {
+        call(&api, Method::PUT, "/v1/location", point, Some(token)).await
+    };
+    let consent = async |token: &str, enabled| {
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":enabled}),
+            Some(token),
+        )
+        .await
+    };
+    let read =
+        async |token: &str| call(&api, Method::GET, "/v1/location", Value::Null, Some(token)).await;
+    let point = json!({"latitude":0.0,"longitude":0.0});
+    assert_eq!(
+        put(&a, point.clone()).await,
+        (StatusCode::CONFLICT, json!({"error":"location_disabled"}))
+    );
+    assert_eq!(consent(&a, true).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put(&a, json!({"latitude":120,"longitude":0})).await,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error":"invalid_coordinates"})
+        )
+    );
+    assert_eq!(put(&a, point.clone()).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        read(&c).await,
+        (
+            StatusCode::OK,
+            json!({"enabled":false,"partner_enabled":false,"own":null,"partner":null,"distance_m":null})
+        )
+    );
+    let (status, shared) = read(&b).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shared["partner"]["latitude"], 0.0);
+    assert_eq!(shared["partner"]["longitude"], 0.0);
+    assert!(shared["partner"]["expires_at"].is_string());
+    assert_eq!(consent(&b, true).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put(&b, json!({"latitude":0.0,"longitude":1.0})).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let distance = read(&a).await.1["distance_m"]
+        .as_f64()
+        .expect("two fresh points");
+    assert!((111_100.0..111_300.0).contains(&distance));
+    assert_eq!(consent(&a, false).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(read(&b).await.1["partner"], Value::Null);
+    assert_eq!(put(&a, point).await.0, StatusCode::CONFLICT);
+    assert_eq!(consent(&a, true).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(read(&b).await.1["partner"], Value::Null);
+    assert_eq!(
+        call(&api, Method::DELETE, "/v1/couple", Value::Null, Some(&b))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(read(&a).await.0, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn location_expiry_removes_the_point_from_public_reads(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 2).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1,"longitude":2}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let read = || call(&api, Method::GET, "/v1/location", Value::Null, Some(&b));
+    assert_eq!(read().await.1["partner"]["longitude"], 2.0);
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    let (status, value) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["partner"], Value::Null);
+    assert_eq!(value["partner_enabled"], true);
+}
+
+#[sqlx::test]
+async fn websocket_carries_only_authorized_invalidations(pool: PgPool) {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let outsider = create_account(&api, "c@example.test", "Casey").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback");
+    let url = format!("ws://{}/v1/events", listener.local_addr().expect("bound"));
+    let router = api.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("websocket server");
+    });
+    assert!(connect_async(&url).await.is_err());
+    let connect = async |token: &str| {
+        let mut request = url.as_str().into_client_request().expect("valid URL");
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let mut socket = connect_async(request)
+            .await
+            .expect("authorized WebSocket")
+            .0;
+        let hello = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("initial event")
+            .expect("message")
+            .expect("valid message");
+        assert_eq!(
+            hello.into_text().expect("text"),
+            r#"{"type":"invalidate","resource":"all"}"#
+        );
+        socket
+    };
+    let mut partner = connect(&b).await;
+    let mut other = connect(&outsider).await;
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1,"longitude":2}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let event = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = partner.next().await {
+            if let Message::Text(text) = frame.expect("valid frame") {
+                return text;
+            }
+        }
+        panic!("socket ended without invalidation");
+    })
+    .await
+    .expect("partner invalidation");
+    assert_eq!(event, r#"{"type":"invalidate","resource":"location"}"#);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), async {
+            while let Some(frame) = other.next().await {
+                if let Message::Text(_) = frame.expect("valid frame") {
+                    return;
+                }
+            }
+            panic!("outsider socket closed");
+        })
+        .await
+        .is_err()
+    );
+    server.abort();
 }

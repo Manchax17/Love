@@ -27,12 +27,19 @@ struct Api;
 pub struct AppState {
     pool: PgPool,
     storage: infrastructure::Storage,
+    events: modules::notifications::Events,
+    location_ttl_seconds: i32,
 }
 
 impl AppState {
-    pub fn from_env(pool: PgPool) -> Result<Self, &'static str> {
+    pub fn from_env(pool: PgPool, location_ttl_seconds: i32) -> Result<Self, &'static str> {
+        if !(1..=86_400).contains(&location_ttl_seconds) {
+            return Err("LOCATION_TTL_SECONDS must be between 1 and 86400");
+        }
         Ok(Self {
             pool,
+            location_ttl_seconds,
+            events: modules::notifications::Events::new(),
             storage: infrastructure::Storage::from_env()?,
         })
     }
@@ -41,6 +48,13 @@ impl AppState {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             timer.tick().await;
+            if sqlx::query("DELETE FROM locations WHERE expires_at <= now()")
+                .execute(&self.pool)
+                .await
+                .is_err()
+            {
+                tracing::warn!("could not purge expired locations");
+            }
             if infrastructure::clean_objects(&self.pool, &self.storage)
                 .await
                 .is_err()
@@ -68,12 +82,16 @@ pub fn app(state: AppState) -> Router {
                 api.merge(modules::auth::Doc::openapi());
                 api.merge(modules::couples::Doc::openapi());
                 api.merge(modules::photos::Doc::openapi());
+                api.merge(modules::locations::Doc::openapi());
+                api.merge(modules::notifications::Doc::openapi());
                 Json(api)
             }),
         )
         .merge(modules::auth::router())
         .merge(modules::couples::router())
         .merge(modules::photos::router())
+        .merge(modules::locations::router())
+        .merge(modules::notifications::router())
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),

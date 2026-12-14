@@ -88,10 +88,11 @@ async fn invite(
 #[utoipa::path(post, path = "/v1/couple/accept", request_body = Accept, security(("bearer" = [])),
     responses((status = 201, body = Couple), (status = 401), (status = 404), (status = 409), (status = 429)))]
 async fn accept(
-    State(pool): State<PgPool>,
+    State(state): State<crate::AppState>,
     Identity(user): Identity,
     Json(input): Json<Accept>,
 ) -> Result<(StatusCode, Json<Couple>), ApiError> {
+    let pool = state.pool.clone();
     limit(&pool, &format!("accept:{user}"), 15).await?;
     let code = input.code.trim();
     if code.len() != 24 {
@@ -138,6 +139,9 @@ async fn accept(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    state
+        .events
+        .publish(super::notifications::Event::for_couple(couple, "couple"));
     Ok((
         StatusCode::CREATED,
         Json(service::current(&pool, user).await?),
@@ -184,13 +188,19 @@ async fn set_date(
 #[utoipa::path(delete, path = "/v1/couple", security(("bearer" = [])),
     responses((status = 204), (status = 401), (status = 404)))]
 async fn unlink(
-    State(pool): State<PgPool>,
+    State(state): State<crate::AppState>,
     Identity(user): Identity,
 ) -> Result<StatusCode, ApiError> {
-    let mut tx = pool.begin().await?;
-    if !service::end_for(&mut tx, user).await? {
+    let mut tx = state.pool.begin().await?;
+    let members = service::end_for(&mut tx, user).await?;
+    if members.is_empty() {
         return Err(ApiError::not_found());
     }
     tx.commit().await?;
+    for member in members {
+        state
+            .events
+            .publish(super::notifications::Event::for_user(member, "couple"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }

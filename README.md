@@ -54,4 +54,6 @@ flutter analyze
 flutter test
 ```
 
+Location is off by default. Location sharing is active only while the Android app is in the foreground and the user has allowed it. Set `LOCATION_TTL_SECONDS` (1–86400; default 900) for shorter development runs. The map uses bundled [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/) land boundaries; there is no tile server, address lookup, or street-level detail, and no map provider receives viewport requests. Background location remains out of scope.
+
 Do not use the development HTTP setup for personal photos or coordinates outside an isolated local test. The eventual release requires HTTPS and WSS. Nothing here deploys to a remote service.

@@ -48,6 +48,17 @@ pub fn digest(value: &str) -> Vec<u8> {
     Sha256::digest(value.as_bytes()).to_vec()
 }
 
+pub fn bearer_hash(headers: &axum::http::HeaderMap) -> Result<Vec<u8>, ApiError> {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token)
+        .ok_or_else(ApiError::unauthorized)?;
+    token_digest(token)
+}
+
 pub fn token_digest(token: &str) -> Result<Vec<u8>, ApiError> {
     let mut bytes = [0; 32];
     if token.len() != 43 || URL_SAFE_NO_PAD.decode_slice(token, &mut bytes).ok() != Some(32) {

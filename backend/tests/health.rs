@@ -25,7 +25,7 @@ async fn get(router: Router, path: &str) -> (StatusCode, Value) {
 async fn health_probes_the_database(pool: PgPool) {
     assert_eq!(
         get(
-            app(AppState::from_env(pool.clone()).expect("test S3 configuration")),
+            app(AppState::from_env(pool.clone(), 900).expect("test S3 configuration")),
             "/health"
         )
         .await,
@@ -34,7 +34,7 @@ async fn health_probes_the_database(pool: PgPool) {
     pool.close().await;
     assert_eq!(
         get(
-            app(AppState::from_env(pool).expect("test S3 configuration")),
+            app(AppState::from_env(pool, 900).expect("test S3 configuration")),
             "/health"
         )
         .await,
@@ -48,7 +48,7 @@ async fn health_probes_the_database(pool: PgPool) {
 #[sqlx::test]
 async fn openapi_documents_the_health_contract(pool: PgPool) {
     let (status, body) = get(
-        app(AppState::from_env(pool).expect("test S3 configuration")),
+        app(AppState::from_env(pool, 900).expect("test S3 configuration")),
         "/openapi.json",
     )
     .await;

@@ -17,7 +17,7 @@ async fn main() -> Result<(), String> {
         .run(&pool)
         .await
         .map_err(|_| "could not apply PostgreSQL migrations")?;
-    let state = dateapp_api::AppState::from_env(pool)?;
+    let state = dateapp_api::AppState::from_env(pool, config.location_ttl_seconds)?;
     let listener = TcpListener::bind(config.bind_addr)
         .await
         .map_err(|_| "could not bind the configured HTTP address")?;

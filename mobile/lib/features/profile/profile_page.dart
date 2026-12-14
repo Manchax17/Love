@@ -89,6 +89,10 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
               child: const Text('Save name'),
             ),
             const SizedBox(height: AlbumStyle.frame),
+            TextButton(
+              onPressed: () => context.push('/privacy'),
+              child: const Text('Privacy settings'),
+            ),
             OutlinedButton(
               onPressed: _busy ? null : () => _act(session.signOut),
               child: const Text('Sign out'),

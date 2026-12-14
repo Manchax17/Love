@@ -1,0 +1,297 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:web_socket_channel/io.dart';
+
+import '../../core/date_api.dart';
+import '../../core/session.dart';
+import '../couple/couple_page.dart';
+import '../photos/photos.dart';
+import 'location_state.dart';
+
+class ForegroundSync extends ConsumerStatefulWidget {
+  const ForegroundSync({super.key, required this.child});
+  final Widget child;
+
+  @override
+  ConsumerState<ForegroundSync> createState() => _ForegroundSyncState();
+}
+
+class _ForegroundSyncState extends ConsumerState<ForegroundSync>
+    with WidgetsBindingObserver {
+  IOWebSocketChannel? _socket;
+  StreamSubscription<Position>? _position;
+  Timer? _reconnect;
+  String? _user;
+  bool _active = false;
+  bool _locating = false;
+  bool _sending = false;
+  DateTime? _lastSent;
+  int _socketEpoch = 0;
+  int _locationEpoch = 0;
+  late final ValueNotifier<bool> _blocked;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _blocked = ref.read(locationBlockProvider)..addListener(_syncLocation);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _active = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _account(ref.read(sessionProvider).value?['id'] as String?);
+    });
+  }
+
+  void _account(String? next) {
+    if (_user == next) return;
+    _stopSocket();
+    _stopPosition();
+    _user = next;
+    _blocked.value = true;
+    if (next != null) {
+      unawaited(_readBlock(next));
+      if (_active) unawaited(_connect());
+    }
+  }
+
+  Future<void> _readBlock(String user) async {
+    try {
+      final stored = await locationStorage.read(key: locationPauseKey(user));
+      if (mounted && _user == user) _blocked.value = stored == 'true';
+    } catch (_) {
+      if (mounted && _user == user) {
+        _problem(
+          'Location is paused: could not verify local privacy settings.',
+        );
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final active = state == AppLifecycleState.resumed;
+    if (_active == active) return;
+    _active = active;
+    if (active && _user != null) {
+      _invalidate('all');
+      unawaited(_connect());
+      _syncLocation();
+    } else {
+      _stopSocket();
+      _stopPosition();
+    }
+  }
+
+  void _invalidate(String target) {
+    if (target == 'photos' && _active) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('The shared gallery was updated.')),
+      );
+    }
+    if (target == 'couple' || target == 'all') ref.invalidate(coupleProvider);
+    if (target == 'location' || target == 'couple' || target == 'all') {
+      ref.invalidate(locationProvider);
+    }
+    if (target == 'photos' || target == 'couple' || target == 'all') {
+      ref.invalidate(photoPageProvider);
+      ref.invalidate(latestReceivedProvider);
+      if (target != 'photos') ref.invalidate(imageProvider);
+    }
+  }
+
+  Future<void> _connect() async {
+    if (!_active || _user == null || _socket != null) return;
+    final epoch = ++_socketEpoch;
+    try {
+      final api = ref.read(apiProvider);
+      final token = await api.accessToken();
+      if (!mounted || epoch != _socketEpoch) return;
+      final uri = api.origin.replace(
+        scheme: api.origin.scheme == 'https' ? 'wss' : 'ws',
+        path: '/v1/events',
+      );
+      final channel = IOWebSocketChannel.connect(
+        uri,
+        headers: {'Authorization': 'Bearer $token'},
+        connectTimeout: const Duration(seconds: 8),
+      );
+      _socket = channel;
+      channel.stream.listen(
+        (event) {
+          if (!mounted || epoch != _socketEpoch || event is! String) return;
+          try {
+            final data = jsonDecode(event);
+            if (data is JsonMap &&
+                data['type'] == 'invalidate' &&
+                data['resource'] is String) {
+              _invalidate(data['resource'] as String);
+            }
+          } on FormatException {
+            return;
+          }
+        },
+        onDone: () => _lost(epoch),
+        onError: (Object _) => _lost(epoch),
+      );
+      await channel.ready;
+    } catch (_) {
+      _lost(epoch);
+    }
+  }
+
+  void _lost(int epoch) {
+    if (!mounted || epoch != _socketEpoch) return;
+    _stopSocket();
+    if (_active && _user != null) {
+      _reconnect = Timer(
+        const Duration(seconds: 5),
+        () => unawaited(_connect()),
+      );
+    }
+  }
+
+  void _stopSocket() {
+    _socketEpoch++;
+    _reconnect?.cancel();
+    final channel = _socket;
+    _socket = null;
+    if (channel != null) {
+      unawaited(
+        channel.sink.close().then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
+  }
+
+  void _problem(String? message) {
+    ref.read(locationProblemProvider).value = message;
+  }
+
+  void _syncLocation() {
+    if (!mounted) return;
+    final state = ref.read(locationProvider).value;
+    if (!_active || _user == null || _blocked.value || state?.enabled != true) {
+      _stopPosition();
+      return;
+    }
+    if (_position == null && !_locating) unawaited(_startPosition());
+  }
+
+  Future<void> _startPosition() async {
+    final epoch = ++_locationEpoch;
+    _locating = true;
+    try {
+      final permission = await Geolocator.checkPermission();
+      final service = await Geolocator.isLocationServiceEnabled();
+      if (!mounted || epoch != _locationEpoch) return;
+      if (!service ||
+          (permission != LocationPermission.whileInUse &&
+              permission != LocationPermission.always)) {
+        _problem(
+          'No new position is being sent. Check location permissions and services.',
+        );
+        return;
+      }
+      _position =
+          Geolocator.getPositionStream(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.medium,
+              distanceFilter: 0,
+            ),
+          ).listen(
+            (position) => unawaited(_sendPosition(position, epoch)),
+            onError: (Object _) {
+              if (mounted && epoch == _locationEpoch) {
+                _problem('No fresh location fix is available.');
+              }
+            },
+          );
+    } catch (_) {
+      if (mounted && epoch == _locationEpoch) {
+        _problem('This device could not start location sharing.');
+      }
+    } finally {
+      if (epoch == _locationEpoch) _locating = false;
+    }
+  }
+
+  Future<void> _sendPosition(Position position, int epoch) async {
+    if (!mounted ||
+        !_active ||
+        _blocked.value ||
+        _sending ||
+        epoch != _locationEpoch) {
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastSent case final previous?
+        when now.difference(previous) < const Duration(seconds: 10)) {
+      return;
+    }
+    _lastSent = now;
+    _sending = true;
+    try {
+      await ref
+          .read(apiProvider)
+          .request<void>(
+            '/v1/location',
+            method: 'PUT',
+            data: {
+              'latitude': position.latitude,
+              'longitude': position.longitude,
+            },
+          );
+      if (mounted && epoch == _locationEpoch) {
+        _problem(null);
+        ref.invalidate(locationProvider);
+      }
+    } on DioException catch (error) {
+      if (mounted && epoch == _locationEpoch) {
+        if ({401, 404, 409}.contains(error.response?.statusCode)) {
+          _stopPosition();
+        }
+        _problem('Your last fix was not shared.');
+      }
+    } catch (_) {
+      if (mounted && epoch == _locationEpoch) {
+        _problem('Your last fix was not shared.');
+      }
+    } finally {
+      _sending = false;
+    }
+  }
+
+  void _stopPosition() {
+    _locationEpoch++;
+    _locating = false;
+    _lastSent = null;
+    final position = _position;
+    _position = null;
+    if (position != null) unawaited(position.cancel());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _blocked.removeListener(_syncLocation);
+    _stopSocket();
+    _stopPosition();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(
+      sessionProvider,
+      (_, value) => _account(value.value?['id'] as String?),
+    );
+    ref.listen(locationProvider, (_, value) {
+      if (!value.isLoading) _syncLocation();
+    });
+    return widget.child;
+  }
+}

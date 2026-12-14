@@ -10,6 +10,8 @@ import 'features/couple/couple_page.dart';
 import 'features/profile/profile_page.dart';
 import 'features/photos/capture_page.dart';
 import 'features/photos/gallery_page.dart';
+import 'features/location/foreground_sync.dart';
+import 'features/location/map_page.dart';
 
 void main() => runApp(const MyApp());
 
@@ -55,6 +57,7 @@ final _routerProvider = Provider<GoRouter>((ref) {
         path: '/avatar',
         builder: (_, _) => const CapturePage(avatar: true),
       ),
+      GoRoute(path: '/privacy', builder: (_, _) => const PrivacyPage()),
       ShellRoute(
         builder: (context, state, child) =>
             _AlbumShell(path: state.matchedLocation, child: child),
@@ -62,6 +65,7 @@ final _routerProvider = Provider<GoRouter>((ref) {
           GoRoute(path: '/home', builder: (_, _) => const CouplePage()),
           GoRoute(path: '/profile', builder: (_, _) => const ProfilePage()),
           GoRoute(path: '/gallery', builder: (_, _) => const GalleryPage()),
+          GoRoute(path: '/map', builder: (_, _) => const MapPage()),
         ],
       ),
     ],
@@ -81,6 +85,7 @@ class _DateApp extends ConsumerWidget {
     theme: AlbumStyle.theme(Brightness.light),
     darkTheme: AlbumStyle.theme(Brightness.dark),
     routerConfig: ref.watch(_routerProvider),
+    builder: (_, child) => ForegroundSync(child: child!),
   );
 }
 
@@ -131,17 +136,19 @@ class _AlbumShell extends StatelessWidget {
     bottomNavigationBar: NavigationBar(
       selectedIndex: switch (path) {
         '/gallery' => 1,
-        '/profile' => 2,
+        '/map' => 2,
+        '/profile' => 3,
         _ => 0,
       },
       onDestinationSelected: (index) =>
-          context.go(const ['/home', '/gallery', '/profile'][index]),
+          context.go(const ['/home', '/gallery', '/map', '/profile'][index]),
       destinations: const [
         NavigationDestination(icon: Icon(Icons.favorite_border), label: 'Home'),
         NavigationDestination(
           icon: Icon(Icons.photo_library_outlined),
           label: 'Gallery',
         ),
+        NavigationDestination(icon: Icon(Icons.map_outlined), label: 'Map'),
         NavigationDestination(
           icon: Icon(Icons.person_outline),
           label: 'Profile',

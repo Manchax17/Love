@@ -4,7 +4,7 @@ pub(super) mod service;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRef, FromRequestParts, State},
-    http::{StatusCode, header, request::Parts},
+    http::{StatusCode, request::Parts},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -68,16 +68,7 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let header = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok());
-        let token = header
-            .and_then(|value| value.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| token)
-            .ok_or_else(ApiError::unauthorized)?;
-        let hash = credentials::token_digest(token)?;
+        let hash = credentials::bearer_hash(&parts.headers)?;
         service::auth_with_hash(&PgPool::from_ref(state), &hash)
             .await
             .map(Self)
@@ -280,10 +271,11 @@ async fn update_profile(
 #[utoipa::path(delete, path = "/v1/me", request_body = AccountDeletion, security(("bearer" = [])),
     responses((status = 204), (status = 401), (status = 429)))]
 async fn delete_account(
-    State(pool): State<PgPool>,
+    State(state): State<crate::AppState>,
     Identity(user): Identity,
     Json(input): Json<AccountDeletion>,
 ) -> Result<StatusCode, ApiError> {
+    let pool = state.pool.clone();
     service::limit(&pool, &format!("delete-account:{user}"), 5).await?;
     if input.password.is_empty() || input.password.len() > 128 {
         return Err(ApiError::unauthorized());
@@ -297,11 +289,16 @@ async fn delete_account(
     }
     let mut tx = pool.begin().await?;
     super::couples::service::lock_user(&mut tx, user).await?;
-    super::couples::service::end_for(&mut tx, user).await?;
+    let members = super::couples::service::end_for(&mut tx, user).await?;
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    for member in members {
+        state
+            .events
+            .publish(super::notifications::Event::for_user(member, "couple"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }

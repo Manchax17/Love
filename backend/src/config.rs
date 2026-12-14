@@ -3,6 +3,7 @@ use std::{env, net::SocketAddr};
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub database_url: String,
+    pub location_ttl_seconds: i32,
 }
 
 impl Config {
@@ -15,7 +16,12 @@ impl Config {
         if database_url.trim().is_empty() {
             return Err("DATABASE_URL is required");
         }
+        let location_ttl_seconds = env::var("LOCATION_TTL_SECONDS")
+            .unwrap_or_else(|_| "900".into())
+            .parse()
+            .map_err(|_| "LOCATION_TTL_SECONDS must be an integer")?;
         Ok(Self {
+            location_ttl_seconds,
             bind_addr,
             database_url,
         })

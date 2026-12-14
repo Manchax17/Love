@@ -155,6 +155,9 @@ async fn upload(
     .await?;
     attach(&mut tx, &key).await?;
     tx.commit().await?;
+    state
+        .events
+        .publish(super::notifications::Event::for_couple(expected, "photos"));
     Ok((StatusCode::CREATED, Json(photo)))
 }
 
@@ -182,15 +185,18 @@ async fn remove(
     Identity(user): Identity,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let key: String = sqlx::query_scalar(
+    let (key, couple): (String, Uuid) = sqlx::query_as(
         "DELETE FROM photos p USING couple_members m WHERE m.user_id = $1 AND p.owner_id = $1
-         AND p.couple_id = m.couple_id AND p.id = $2 RETURNING p.object_key",
+         AND p.couple_id = m.couple_id AND p.id = $2 RETURNING p.object_key, p.couple_id",
     )
     .bind(user)
     .bind(id)
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(ApiError::not_found)?;
+    state
+        .events
+        .publish(super::notifications::Event::for_couple(couple, "photos"));
     crate::infrastructure::clean_object(&state.pool, &state.storage, &key).await?;
     Ok(StatusCode::NO_CONTENT)
 }

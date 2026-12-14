@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Take a photo to share with your partner.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Choose a photo to share or use as your profile picture.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Share your latest location with your partner only when DateAPP is active and you opt in.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>

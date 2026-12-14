@@ -8,6 +8,7 @@ import '../../app/theme.dart';
 import '../../core/date_api.dart';
 import '../../core/session.dart';
 import '../photos/photos.dart';
+import '../location/location_state.dart';
 
 final coupleProvider = FutureProvider.autoDispose<JsonMap?>((ref) async {
   if (ref.watch(sessionProvider).value == null) return null;
@@ -236,6 +237,7 @@ class _CouplePageState extends ConsumerState<CouplePage> {
     final partner = (couple['partner'] as JsonMap)['display_name'] as String;
     final theme = Theme.of(context);
     final latest = ref.watch(latestReceivedProvider);
+    final location = ref.watch(locationProvider).value;
     return [
       DecoratedBox(
         decoration: BoxDecoration(
@@ -302,6 +304,19 @@ class _CouplePageState extends ConsumerState<CouplePage> {
               ? 'Set your anniversary'
               : 'Edit your anniversary',
         ),
+      ),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Location sharing'),
+        subtitle: Text(
+          location == null
+              ? 'Location status unavailable'
+              : location.distanceMeters != null
+              ? '${(location.distanceMeters! / 1000).toStringAsFixed(1)} km apart'
+              : 'Your sharing is ${location.enabled ? 'on' : 'off'}',
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => context.go('/map'),
       ),
       TextButton(
         onPressed: _busy ? null : _unlink,

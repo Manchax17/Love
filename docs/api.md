@@ -16,10 +16,10 @@ The table is the implementation target. The running server serves the implemente
 | `POST`, `GET /v1/photos` | Upload a JPEG or PNG binary body (8 MiB, max 4096 px per axis, re-encoded JPEG). List `{items:[{id,owner_id,created_at}],next_before}` descending, up to 30. Pass `?before=<encoded cursor>` for the next page or `?received=true` to omit your own uploads. |
 | `GET`, `DELETE /v1/photos/{id}` | Download JPEG bytes without caching, or remove an owned photo. Other couples receive `404`. |
 | `PUT /v1/me/avatar`, `GET /v1/users/{id}/avatar` | Upload a private profile image; read only the caller's or current partner's image. |
-| `GET /v1/location` | Return own opt-in state and unexpired shared points for the authenticated couple. |
+| `GET /v1/location` | `{enabled,partner_enabled,own,partner,distance_m}` for the authenticated couple. Nullable points contain `{latitude,longitude,updated_at,expires_at}`; expired or disabled points are omitted as `null`. Distance exists only if both points are fresh. |
 | `PUT /v1/location/preference` | `{enabled:bool}`; opting out invalidates the last point. |
 | `PUT /v1/location` | `{latitude,longitude}` → replace latest point; requires consent and an active couple. |
-| `GET /v1/events` (WebSocket) | Bearer authentication at upgrade; events carry invalidation keys, not photos or coordinates. |
+| `GET /v1/events` (WebSocket) | Bearer authentication at upgrade and before each event, plus periodic expiry checks. A frame such as `{"type":"invalidate","resource":"location"}` instructs the client to re-fetch; no coordinates, user IDs, or photos travel in a frame. `all`, `couple`, `photos` and `location` are the current resource keys. |
 
 Registration requires a password of at least 12 characters and at most 128 UTF-8 bytes. Login allows five attempts per normalized account per minute, including incorrect attempts, plus a service-wide limit. Unauthorized login does not distinguish an unknown account from a wrong password. Login and refresh return secrets once and are not cacheable. Use the latest refresh secret for logout; the same logout request is safe to repeat.
 
