@@ -9,6 +9,8 @@ final apiProvider = Provider<DateApi>(
 
 final sessionProvider = AsyncNotifierProvider<SessionController, JsonMap?>(
   SessionController.new,
+  // The Boot screen owns retries; Riverpod must not silently re-run restore.
+  retry: (_, _) => null,
 );
 
 final activeSessionScopeProvider = Provider<Object?>((ref) {
@@ -21,7 +23,17 @@ class SessionController extends AsyncNotifier<JsonMap?> {
   int _transition = 0;
 
   @override
-  Future<JsonMap?> build() => ref.watch(apiProvider).restore();
+  Future<JsonMap?> build() {
+    final api = ref.watch(apiProvider);
+    final loss = api.sessionLoss;
+    void clearProfile() {
+      if (state.value != null) state = const AsyncData(null);
+    }
+
+    loss.addListener(clearProfile);
+    ref.onDispose(() => loss.removeListener(clearProfile));
+    return api.restore();
+  }
 
   Future<void> signIn(String email, String password) async {
     final transition = ++_transition;
@@ -41,18 +53,24 @@ class SessionController extends AsyncNotifier<JsonMap?> {
 
   Future<void> rename(String name) async {
     final transition = _transition;
+    final scope = _api.sessionScope;
     final response = await _api.request<JsonMap>(
       '/v1/me',
       method: 'PATCH',
       data: {'display_name': name},
     );
-    if (transition != _transition) throw StateError('Session changed.');
+    if (transition != _transition || !identical(scope, _api.sessionScope)) {
+      throw StateError('Session changed.');
+    }
     state = AsyncData(response.data!);
   }
 
-  Future<void> signOut() async {
+  Future<void> signOut({void Function(SignOutResult)? onResult}) async {
     final transition = ++_transition;
-    await _api.signOut();
-    if (transition == _transition) state = const AsyncData(null);
+    final pending = _api.signOut();
+    state = const AsyncData(null);
+
+    final result = await pending;
+    if (ref.mounted && transition == _transition) onResult?.call(result);
   }
 }
