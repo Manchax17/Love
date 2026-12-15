@@ -20,6 +20,18 @@ DateAPP accepts passphrases and provides field-specific feedback without disclos
 
 This follows the length, composition, autofill, feedback, and neutral-response guidance of [NIST SP 800-63B-4, Password Verifiers](https://pages.nist.gov/800-63-4/sp800-63b.html#passwordver) and the [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html). It is **not** a claim of full conformance: the blocklist is a starter set, there is no email verification, and NFC normalization was not silently introduced because older hashes verify exact UTF-8 bytes. Real accounts require protected transport as documented in the runbook.
 
+## Request limits and trusted origins
+
+PostgreSQL enforces separate service-wide fixed windows for registration, login, and refresh. Login also has a fixed window per normalized email. These are admission limits, not counters of incorrect passwords: an admitted login attempt counts before password verification, and a valid registration request follows the same hashing path whether or not the account already exists. A rejected limit returns `429 {"error":"rate_limited"}` without `Retry-After`. The service-wide limits protect the pilot from excess work but share capacity across accounts. They do not enforce fairness or bound concurrent Argon2id jobs. Expired counters stop affecting admission, but expired rows are removed as registration and login traffic permits, not on a retention deadline.
+
+The app server does not use request origin for these limits. If a production deployment adds origin-aware limits, prefer enforcing them at the controlled edge using the transport peer address. If forwarding origin to the app server, restrict ingress to authorized proxies, strip or overwrite client-supplied forwarding headers at the edge, and use only origin metadata from the configured trusted hops. Never trust raw `X-Forwarded-For` or other client-controlled headers. Account and service-wide controls still matter behind shared networks. Changing thresholds, storage, or failure behavior requires deployment capacity and product decisions.
+
+## Session rotation and sign-out
+
+A successful refresh replaces both credentials without extending the session’s absolute deadline. Logout revokes only the session whose current refresh secret matches. A well-formed stale secret, a matching secret, and a repeat after revocation all receive the same empty `204`; that response acknowledges processing, not revocation of a session family or cancellation of work already authorized. A separate login to the same account has its own session.
+
+On Android, when sign-out cannot advance the local generation floor, the app tries to overwrite the secure-store record with a marker containing no credentials, even if deletion reported success. This is a fallback, not confirmation of durable cleanup. The app still signs out immediately in memory, warns that it could not confirm local cleanup, and reports server acknowledgement separately. If no persistent protection takes effect, the app cannot guarantee what a fresh process will read. Mocked storage tests verify the app’s response to that uncertainty; they do not establish Android crash or disk behavior.
+
 ## Contract and verification surfaces
 
 - Backend: `backend/src/modules/auth/{mod.rs,password_policy.rs}` keeps policy server-side and emits structured field errors. See [API contracts](api.md) for the `password_confirmation` and empty `204` changes. Older enrollment clients must update; existing sign-in wire format is unchanged.

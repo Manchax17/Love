@@ -319,6 +319,7 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
     let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     register(&api).await;
     let tokens = login(&api).await;
+    let other_session = login(&api).await;
     let refresh = json!({"refresh_token":tokens["refresh_token"]});
     let rotate = || {
         call(
@@ -364,11 +365,9 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
         .0,
         StatusCode::OK
     );
-    let body = json!({"refresh_token":issued.1["refresh_token"]});
-    assert_eq!(
-        call(&api, Method::POST, "/v1/auth/logout", body.clone(), None).await,
-        (StatusCode::NO_CONTENT, Value::Null)
-    );
+    let logout = |body| call(&api, Method::POST, "/v1/auth/logout", body, None);
+    let acknowledged = (StatusCode::NO_CONTENT, Value::Null);
+    assert_eq!(logout(refresh).await, acknowledged);
     assert_eq!(
         call(
             &api,
@@ -379,14 +378,52 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
         )
         .await
         .0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::OK,
+        "acknowledging a rotated-away refresh does not revoke its replacement"
+    );
+
+    let body = json!({"refresh_token":issued.1["refresh_token"]});
+    assert_eq!(logout(body.clone()).await, acknowledged);
+    assert_eq!(logout(body.clone()).await, acknowledged);
+    let unauthorized = (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/v1/me",
+            Value::Null,
+            issued.1["access_token"].as_str()
+        )
+        .await,
+        unauthorized
     );
     assert_eq!(
-        call(&api, Method::POST, "/v1/auth/refresh", body, None)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
+        call(&api, Method::POST, "/v1/auth/refresh", body, None).await,
+        unauthorized
     );
+
+    let (status, profile) = call(
+        &api,
+        Method::GET,
+        "/v1/me",
+        Value::Null,
+        other_session["access_token"].as_str(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(profile["email"], EMAIL);
+    let (status, renewed) = call(
+        &api,
+        Method::POST,
+        "/v1/auth/refresh",
+        json!({"refresh_token":other_session["refresh_token"]}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(renewed["access_token"].is_string());
+    assert!(renewed["refresh_token"].is_string());
+    assert_ne!(renewed["refresh_token"], other_session["refresh_token"]);
 }
 
 #[sqlx::test]
