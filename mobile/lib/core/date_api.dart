@@ -1,10 +1,16 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+const _sessionGeneration = MethodChannel(
+  'app.dateapp.dateapp/session_generation',
+);
 const _sessionKey = 'dateapp.session.v1';
+const _rotationPendingRecord = 'rotation-pending';
 const _configuredOrigin = String.fromEnvironment(
   'API_ORIGIN',
   defaultValue: 'http://10.0.2.2:3000',
@@ -17,9 +23,14 @@ class DateApi {
 
   final FlutterSecureStorage _storage;
   final Dio _http;
+  final _usesGenerationFloor =
+      Platform.isAndroid ||
+      (kDebugMode &&
+          debugDefaultTargetPlatformOverride == TargetPlatform.android);
   _Session? _session;
   Future<_Session>? _renewing;
   Future<void> _storageTail = Future<void>.value();
+  final _sessionLoss = ValueNotifier<Object?>(null);
   Object _lifetime = Object();
   Object? _signInAttempt;
   bool _closing = false;
@@ -47,6 +58,8 @@ class DateApi {
   Uri get origin => Uri.parse(_http.options.baseUrl);
 
   Object? get sessionScope => _closing || _session == null ? null : _lifetime;
+
+  Listenable get sessionLoss => _sessionLoss;
 
   Future<void> register({
     required String email,
@@ -78,7 +91,7 @@ class DateApi {
     final next = _Session.fromResponse(response.data!);
     final lifetime = _beginSession();
     try {
-      await _save(next, lifetime);
+      await _persist(lifetime, session: next);
       _requireSession(lifetime);
       final profile = await me();
       _requireSession(lifetime);
@@ -91,12 +104,26 @@ class DateApi {
 
   Future<JsonMap?> restore() async {
     final lifetime = _beginSession();
-    final saved = await _withStorage(() => _storage.read(key: _sessionKey));
+    final (saved, floor) = await _withStorage(() async {
+      _requireLifetime(lifetime);
+      final saved = await _storage.read(key: _sessionKey);
+      final floor = saved != null && _usesGenerationFloor
+          ? await _withRotationStorage(lifetime, () => _generation('read'))
+          : null;
+      return (saved, floor);
+    });
     _requireLifetime(lifetime);
     if (saved == null) return null;
+    if (saved == _rotationPendingRecord) {
+      await _clear(lifetime);
+      return null;
+    }
     try {
-      final data = jsonDecode(saved);
-      _session = _Session.fromStorage(data as JsonMap);
+      final session = _Session.fromStorage(saved);
+      // A different API instance may still be saving a replacement. Do not
+      // delete the slot just because the record we read is below the floor.
+      if (floor != null && session.generation != floor) return null;
+      _session = session;
     } on FormatException {
       await _clear(lifetime);
       return null;
@@ -108,6 +135,8 @@ class DateApi {
       final profile = await me();
       _requireSession(lifetime);
       return profile;
+    } on _SignInRequired {
+      return null;
     } on DioException catch (error) {
       if (error.response?.statusCode != 401) rethrow;
       await _clear(lifetime);
@@ -205,20 +234,90 @@ class DateApi {
   }
 
   Future<_Session> _rotate(_Session previous, Object lifetime) async {
+    // Fence the persisted secret before dispatch so a restart cannot replay it.
+    final reserved = await _withRotationStorage(lifetime, () async {
+      if (!_usesGenerationFloor) {
+        await _persist(lifetime);
+        return null;
+      }
+      return _withStorage(() async {
+        _requireLifetime(lifetime);
+        final next = await _generation('advance', previous.generation);
+        if (next - 1 != previous.generation) {
+          throw const _RotationStorageError();
+        }
+        return next;
+      });
+    });
+    _requireLifetime(lifetime);
+    var awaitingResponse = true;
     try {
       final response = await _http.post<JsonMap>(
         '/v1/auth/refresh',
         data: {'refresh_token': previous.refresh},
       );
+      awaitingResponse = false;
       final next = _Session.fromResponse(response.data!);
-      await _save(next, lifetime);
-      return next;
-    } on DioException catch (error) {
+      return (await _persist(lifetime, session: next, reserved: reserved))!;
+    } catch (error) {
       _requireLifetime(lifetime);
-      if (error.response?.statusCode == 401) await _clear(lifetime);
-      rethrow;
+      if (awaitingResponse &&
+          error is DioException &&
+          _canRetryRotation(error)) {
+        // Only this lifetime knows the old secret wasn't consumed. Keep that
+        // knowledge in memory even if saving it for a later restore fails.
+        final retryable = reserved == null
+            ? previous
+            : previous.atGeneration(reserved);
+        _session = retryable;
+        await _withRotationStorage(
+          lifetime,
+          () => _persist(lifetime, session: retryable, reserved: reserved),
+        );
+        _requireLifetime(lifetime);
+        rethrow;
+      }
+      final cleanup = _clear(lifetime);
+      _sessionLoss.value = lifetime;
+      try {
+        await cleanup;
+      } catch (_) {
+        if (reserved == null) rethrow;
+        _requireLifetime(lifetime);
+        // The committed floor already excludes the old record on Android.
+      }
+      throw const _SignInRequired();
     }
   }
+
+  static Future<int> _generation(String method, [int? expected]) async {
+    final value = await _sessionGeneration.invokeMethod<Object?>(
+      method,
+      expected,
+    );
+    if (value is! int || value < 0) throw const _RotationStorageError();
+    return value;
+  }
+
+  Future<T> _withRotationStorage<T>(
+    Object lifetime,
+    Future<T> Function() action,
+  ) async {
+    try {
+      return await action();
+    } catch (_, stack) {
+      _requireLifetime(lifetime);
+      Error.throwWithStackTrace(const _RotationStorageError(), stack);
+    }
+  }
+
+  static bool _canRetryRotation(DioException error) =>
+      error.response?.statusCode == 429 ||
+      error.type == DioExceptionType.connectionTimeout ||
+      // The native Dio adapter also reports a closed response as a
+      // connectionError, but wraps it in HttpException, not SocketException.
+      (error.type == DioExceptionType.connectionError &&
+          error.error is SocketException);
 
   Object _beginSession() {
     if (_closing) throw StateError('Sign-out is already in progress.');
@@ -247,11 +346,23 @@ class DateApi {
     return result;
   }
 
-  Future<void> _save(_Session value, Object lifetime) => _withStorage(() async {
+  Future<_Session?> _persist(
+    Object lifetime, {
+    _Session? session,
+    int? reserved,
+  }) => _withStorage(() async {
     _requireLifetime(lifetime);
-    await _storage.write(key: _sessionKey, value: jsonEncode(value.toJson()));
+    final saved = session != null && _usesGenerationFloor
+        ? session.atGeneration(reserved ?? await _generation('read'))
+        : session;
     _requireLifetime(lifetime);
-    _session = value;
+    await _storage.write(
+      key: _sessionKey,
+      value: saved?.serialize() ?? _rotationPendingRecord,
+    );
+    _requireLifetime(lifetime);
+    if (saved != null) _session = saved;
+    return saved;
   });
 
   Future<void> _clear(Object lifetime) {
@@ -266,8 +377,22 @@ class DateApi {
   }
 }
 
+class _SignInRequired implements Exception {
+  const _SignInRequired();
+}
+
+class _RotationStorageError implements Exception {
+  const _RotationStorageError();
+}
+
 class _Session {
-  const _Session(this.access, this.refresh, this.validUntil);
+  const _Session(
+    this.access,
+    this.refresh,
+    this.validUntil, {
+    this.generation = 0,
+    this._storedRecord,
+  });
 
   factory _Session.fromResponse(JsonMap data) => _Session(
     data['access_token'] as String,
@@ -275,24 +400,46 @@ class _Session {
     DateTime.now().add(Duration(seconds: data['expires_in'] as int)),
   );
 
-  factory _Session.fromStorage(JsonMap data) => _Session(
-    data['access'] as String,
-    data['refresh'] as String,
-    DateTime.parse(data['valid_until'] as String),
-  );
+  factory _Session.fromStorage(String record) {
+    final data = jsonDecode(record) as JsonMap;
+    final generation = data.containsKey('generation') ? data['generation'] : 0;
+    if (generation is! int || generation < 0) {
+      throw const FormatException('Invalid session generation');
+    }
+    return _Session(
+      data['access'] as String,
+      data['refresh'] as String,
+      DateTime.parse(data['valid_until'] as String),
+      generation: generation,
+      storedRecord: record,
+    );
+  }
 
   final String access;
   final String refresh;
   final DateTime validUntil;
+  final int generation;
+  final String? _storedRecord;
 
-  JsonMap toJson() => {
-    'access': access,
-    'refresh': refresh,
-    'valid_until': validUntil.toIso8601String(),
-  };
+  _Session atGeneration(int value) => value == generation
+      ? this
+      : _Session(access, refresh, validUntil, generation: value);
+
+  String serialize() =>
+      _storedRecord ??
+      jsonEncode({
+        'access': access,
+        'refresh': refresh,
+        'valid_until': validUntil.toIso8601String(),
+        if (generation != 0) 'generation': generation,
+      });
 }
 
 String safeError(Object error) {
+  if (error is _SignInRequired) return 'Your session ended. Sign in again.';
+  if (error is _RotationStorageError) {
+    return 'Could not save your session on this device. Try again.';
+  }
   if (error is DioException) {
     return switch (error.response?.statusCode) {
       401 => 'Check your credentials or sign in again.',

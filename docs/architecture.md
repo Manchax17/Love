@@ -26,6 +26,10 @@ flowchart LR
 | No external map service by default | Bundle a local map style for plotting actual authorized positions; documented tile providers can add geographic detail but see viewport requests. Enable one knowingly. The initial Natural Earth style offers land and water, not addresses or street detail. |
 | Garage 2.6.0 only for local S3 | Single node, durable development volumes, signed requests and no website/admin surface exposed. Production needs managed security, encrypted backups and a tested retention policy. |
 
+Session restore leaves credentials intact on temporary failures when reading the profile; use **Retry** to try again. Before sending a refresh on Android, the app synchronously commits an increased generation floor in its private preferences. The preference and its internal channel carry only a counter, not credentials. A secure-store record must match that floor to be restored (older records without a generation count as zero). This excludes the old credential even when replacing or deleting it fails. Non-Android clients still use a non-secret marker in the secure-store slot; that is not an equivalent native durability guarantee.
+
+Only a known pre-send failure or a rate-limit rejection permits saving the old credential at the new generation, within the same live session. If the process stops before doing that or before saving replacement credentials, sign-in can be required even if the refresh never reached the server. The Android fence relies on the OS reporting a successful synchronous commit; it is not a guarantee against disk failure or app data loss. If refresh is rejected as unauthorized or the client cannot recover the replacement credentials, sign in again. This does not confirm remote revocation.
+
 ## Entity relationships
 
 ```mermaid
