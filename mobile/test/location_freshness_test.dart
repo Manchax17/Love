@@ -74,5 +74,13 @@ void main() {
         isFalse,
       );
     });
+
+    test('reset clears duplicate and throttle state for a new session', () {
+      final gate = LocationFixGate();
+      final fix = now.subtract(const Duration(seconds: 2));
+      expect(gate.shouldSend(fix, now), isTrue);
+      gate.reset();
+      expect(gate.shouldSend(fix, now), isTrue);
+    });
   });
 }
