@@ -126,3 +126,21 @@ async fn invalidation(socket: &mut WebSocket, resource: &str) -> Result<(), axum
         ))
         .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lagging_subscriber_must_perform_a_full_resync() {
+        let events = Events::new();
+        let mut receiver = events.0.subscribe();
+        for _ in 0..65 {
+            events.publish(Event::for_user(Uuid::new_v4(), "location"));
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+    }
+}

@@ -255,7 +255,7 @@ async fn profile(
 #[utoipa::path(patch, path = "/v1/me", request_body = ProfilePatch, security(("bearer" = [])),
     responses((status = 200, body = Profile), (status = 401), (status = 422)))]
 async fn update_profile(
-    State(pool): State<PgPool>,
+    State(state): State<crate::AppState>,
     Identity(user): Identity,
     Json(input): Json<ProfilePatch>,
 ) -> Result<Json<Profile>, ApiError> {
@@ -266,9 +266,19 @@ async fn update_profile(
     )
     .bind(name)
     .bind(user)
-    .fetch_optional(&pool)
+    .fetch_optional(&state.pool)
     .await?
     .ok_or_else(ApiError::unauthorized)?;
+    let couple: Option<Uuid> =
+        sqlx::query_scalar("SELECT couple_id FROM couple_members WHERE user_id = $1")
+            .bind(user)
+            .fetch_optional(&state.pool)
+            .await?;
+    if let Some(couple) = couple {
+        state
+            .events
+            .publish(super::notifications::Event::for_couple(couple, "couple"));
+    }
     Ok(Json(profile))
 }
 

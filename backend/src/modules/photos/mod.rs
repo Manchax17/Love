@@ -223,6 +223,16 @@ async fn put_avatar(
         .bind(user).bind(&key).bind(size).execute(&mut *tx).await?;
     attach(&mut tx, &key).await?;
     tx.commit().await?;
+    let couple: Option<Uuid> =
+        sqlx::query_scalar("SELECT couple_id FROM couple_members WHERE user_id = $1")
+            .bind(user)
+            .fetch_optional(&state.pool)
+            .await?;
+    if let Some(couple) = couple {
+        state
+            .events
+            .publish(super::notifications::Event::for_couple(couple, "couple"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

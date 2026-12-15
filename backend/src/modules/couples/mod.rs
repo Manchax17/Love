@@ -160,7 +160,7 @@ async fn current(
 #[utoipa::path(patch, path = "/v1/couple", request_body = RelationshipDate, security(("bearer" = [])),
     responses((status = 200, body = Couple), (status = 401), (status = 404), (status = 422)))]
 async fn set_date(
-    State(pool): State<PgPool>,
+    State(state): State<crate::AppState>,
     Identity(user): Identity,
     Json(input): Json<RelationshipDate>,
 ) -> Result<Json<Couple>, ApiError> {
@@ -170,19 +170,21 @@ async fn set_date(
             "invalid_relationship_date",
         ));
     }
-    let count = sqlx::query(
+    let couple: Option<Uuid> = sqlx::query_scalar(
         "UPDATE couples SET started_on = $1, updated_at = now() WHERE ended_at IS NULL
-         AND id = (SELECT couple_id FROM couple_members WHERE user_id = $2)",
+         AND id = (SELECT couple_id FROM couple_members WHERE user_id = $2) RETURNING id",
     )
     .bind(input.started_on)
     .bind(user)
-    .execute(&pool)
-    .await?
-    .rows_affected();
-    if count == 0 {
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(couple) = couple else {
         return Err(ApiError::not_found());
-    }
-    current(State(pool), Identity(user)).await
+    };
+    state
+        .events
+        .publish(super::notifications::Event::for_couple(couple, "couple"));
+    current(State(state.pool), Identity(user)).await
 }
 
 #[utoipa::path(delete, path = "/v1/couple", security(("bearer" = [])),

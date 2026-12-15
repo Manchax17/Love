@@ -1247,6 +1247,297 @@ async fn websocket_carries_only_authorized_invalidations(pool: PgPool) {
     server.abort();
 }
 
+#[sqlx::test]
+async fn couple_changes_notify_partner_without_crossing_couples(pool: PgPool) {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let outsider = create_account(&api, "c@example.test", "Casey").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback");
+    let url = format!("ws://{}/v1/events", listener.local_addr().expect("bound"));
+    let router = api.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("websocket server");
+    });
+    let connect = async |token: &str| {
+        let mut request = url.as_str().into_client_request().expect("valid URL");
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let mut socket = connect_async(request)
+            .await
+            .expect("authorized WebSocket")
+            .0;
+        let hello = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("initial event")
+            .expect("message")
+            .expect("valid message");
+        assert_eq!(
+            hello.into_text().expect("text"),
+            r#"{"type":"invalidate","resource":"all"}"#
+        );
+        socket
+    };
+    let mut partner = connect(&b).await;
+    let mut other = connect(&outsider).await;
+
+    let next_text = async |socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >| {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = socket.next().await {
+                if let Message::Text(text) = frame.expect("valid frame") {
+                    return text;
+                }
+            }
+            panic!("socket ended without invalidation");
+        })
+        .await
+        .expect("expected invalidation")
+    };
+
+    assert_eq!(
+        call(
+            &api,
+            Method::PATCH,
+            "/v1/couple",
+            json!({"started_on":"2024-02-29"}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        next_text(&mut partner).await,
+        r#"{"type":"invalidate","resource":"couple"}"#
+    );
+
+    assert_eq!(
+        call(
+            &api,
+            Method::PATCH,
+            "/v1/me",
+            json!({"display_name":"Alex Renamed"}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        next_text(&mut partner).await,
+        r#"{"type":"invalidate","resource":"couple"}"#
+    );
+
+    let (status, _, _) = image_call(
+        &api,
+        Method::PUT,
+        "/v1/me/avatar",
+        &a,
+        include_bytes!("fixtures/synthetic-gps.jpg"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        next_text(&mut partner).await,
+        r#"{"type":"invalidate","resource":"couple"}"#
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), async {
+            while let Some(frame) = other.next().await {
+                if let Message::Text(_) = frame.expect("valid frame") {
+                    return;
+                }
+            }
+            panic!("outsider socket closed");
+        })
+        .await
+        .is_err(),
+        "an unrelated account must not receive couple invalidations"
+    );
+    server.abort();
+}
+
+#[sqlx::test]
+async fn websocket_reconnect_after_restart_resyncs_from_database(pool: PgPool) {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let state = AppState::from_env(pool.clone(), 900).expect("test S3 configuration");
+    let api = app(state.clone());
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1,"longitude":2}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback");
+    let first_url = format!(
+        "ws://{}/v1/events",
+        first.local_addr().expect("bound address")
+    );
+    let first_router = api.clone();
+    let first_server = tokio::spawn(async move {
+        axum::serve(first, first_router)
+            .await
+            .expect("first websocket server");
+    });
+    let connect = async |url: &str| {
+        let mut request = url.into_client_request().expect("valid URL");
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {b}").parse().expect("header"),
+        );
+        let mut socket = connect_async(request)
+            .await
+            .expect("authorized WebSocket")
+            .0;
+        let hello = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("initial event")
+            .expect("message")
+            .expect("valid message");
+        assert_eq!(
+            hello.into_text().expect("text"),
+            r#"{"type":"invalidate","resource":"all"}"#
+        );
+        socket
+    };
+    let first_socket = connect(&first_url).await;
+    drop(first_socket);
+    first_server.abort();
+    let _ = first_server.await;
+
+    // A new process has a fresh in-memory event bus but keeps sessions in PostgreSQL.
+    let restarted = app(AppState::from_env(pool, 900).expect("restarted S3 configuration"));
+    assert_eq!(
+        call(
+            &restarted,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":3,"longitude":4}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback");
+    let second_url = format!(
+        "ws://{}/v1/events",
+        second.local_addr().expect("bound address")
+    );
+    let second_router = restarted.clone();
+    let second_server = tokio::spawn(async move {
+        axum::serve(second, second_router)
+            .await
+            .expect("restarted websocket server");
+    });
+    let mut socket = connect(&second_url).await;
+    let (status, sharing) = call(
+        &restarted,
+        Method::GET,
+        "/v1/location",
+        Value::Null,
+        Some(&b),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sharing["partner"]["longitude"], 4.0,
+        "the client recovers the state changed while disconnected"
+    );
+    assert_eq!(
+        call(
+            &restarted,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":5,"longitude":6}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let event = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = socket.next().await {
+            if let Message::Text(text) = frame.expect("valid frame") {
+                return text;
+            }
+        }
+        panic!("socket ended without invalidation");
+    })
+    .await
+    .expect("invalidation after restart");
+    assert_eq!(event, r#"{"type":"invalidate","resource":"location"}"#);
+    second_server.abort();
+}
+
 async fn me_status(api: &Router, token: &str) -> StatusCode {
     call(api, Method::GET, "/v1/me", Value::Null, Some(token))
         .await
