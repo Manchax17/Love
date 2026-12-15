@@ -78,7 +78,9 @@ pub async fn clean_objects(pool: &PgPool, storage: &Storage) -> Result<(), sqlx:
         "SELECT object_key FROM object_cleanup WHERE eligible_at <= now() ORDER BY eligible_at LIMIT 32",
     ).fetch_all(pool).await?;
     for key in keys {
-        clean_object(pool, storage, &key).await?;
+        if clean_object(pool, storage, &key).await.is_err() {
+            tracing::warn!("could not acknowledge object cleanup");
+        }
     }
     Ok(())
 }
@@ -94,4 +96,90 @@ pub async fn clean_object(pool: &PgPool, storage: &Storage, key: &str) -> Result
         Err(_) => tracing::warn!("object cleanup failed; entry retained"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[sqlx::test]
+    async fn cleanup_pass_continues_after_one_acknowledgement_fails(pool: PgPool) {
+        let storage = Storage::from_env().expect("test S3 configuration");
+        let id = Uuid::new_v4();
+        let older = format!("test-cleanup-older/{id}");
+        let later = format!("test-cleanup-later/{id}");
+        for key in [&older, &later] {
+            assert!(
+                storage
+                    .put(key, b"disposable cleanup test object".to_vec())
+                    .await
+                    .is_ok(),
+                "write synthetic object"
+            );
+        }
+        sqlx::query(
+            "INSERT INTO object_cleanup (object_key, eligible_at)
+             VALUES ($1, now() - interval '2 minutes'), ($2, now() - interval '1 minute')",
+        )
+        .bind(&older)
+        .bind(&later)
+        .execute(&pool)
+        .await
+        .expect("seed two entries in a fixed order");
+        // Count the attempt even though its DELETE rolls back, as in the HTTP deletion test.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE test_cleanup_ack_attempts;
+             CREATE FUNCTION test_fail_cleanup_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM nextval('test_cleanup_ack_attempts');
+                 RAISE EXCEPTION 'synthetic cleanup acknowledgement failure';
+             END;
+             $$;
+             CREATE TRIGGER test_fail_cleanup_ack BEFORE DELETE ON object_cleanup
+             FOR EACH ROW WHEN (OLD.object_key LIKE 'test-cleanup-older/%')
+             EXECUTE FUNCTION test_fail_cleanup_ack();",
+        )
+        .execute(&pool)
+        .await
+        .expect("reject acknowledgement for only the older object");
+
+        let pass = clean_objects(&pool, &storage).await;
+        let attempts: (i64, bool) =
+            sqlx::query_as("SELECT last_value, is_called FROM test_cleanup_ack_attempts")
+                .fetch_one(&pool)
+                .await
+                .expect("read acknowledgement attempts");
+        let queued: Vec<String> =
+            sqlx::query_scalar("SELECT object_key FROM object_cleanup ORDER BY eligible_at")
+                .fetch_all(&pool)
+                .await
+                .expect("read retained entries");
+        let older_object = storage.0.head(&Path::from(older.as_str())).await;
+        let later_object = storage.0.head(&Path::from(later.as_str())).await;
+
+        // Retry before asserting so both test objects are cleaned up even on RED.
+        sqlx::query("DROP TRIGGER test_fail_cleanup_ack ON object_cleanup")
+            .execute(&pool)
+            .await
+            .expect("restore acknowledgements");
+        clean_objects(&pool, &storage).await.expect("retry cleanup");
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+            .fetch_one(&pool)
+            .await
+            .expect("read queue after retry");
+
+        assert_eq!(attempts, (1, true));
+        assert!(matches!(
+            older_object,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert_eq!(queued, [older], "only the older entry should remain");
+        assert!(matches!(
+            later_object,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(pass.is_ok(), "the batch scan succeeded");
+        assert_eq!(remaining, 0, "retry acknowledges the already absent object");
+    }
 }
