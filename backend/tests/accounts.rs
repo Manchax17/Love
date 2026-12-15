@@ -1140,6 +1140,77 @@ async fn location_expiry_removes_the_point_from_public_reads(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn concurrent_location_opt_out_and_update_converge_without_points(pool: PgPool) {
+    let api = app(AppState::from_env(pool.clone(), 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1,"longitude":2}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let opt_out = call(
+        &api,
+        Method::PUT,
+        "/v1/location/preference",
+        json!({"enabled":false}),
+        Some(&a),
+    );
+    let update = call(
+        &api,
+        Method::PUT,
+        "/v1/location",
+        json!({"latitude":3,"longitude":4}),
+        Some(&a),
+    );
+    let (opt_out, update) = tokio::join!(opt_out, update);
+    assert_eq!(opt_out.0, StatusCode::NO_CONTENT);
+    assert!(
+        matches!(update.0, StatusCode::NO_CONTENT | StatusCode::CONFLICT),
+        "a racing update either commits before opt-out or observes disabled consent"
+    );
+    let (_, sharing) = call(&api, Method::GET, "/v1/location", Value::Null, Some(&b)).await;
+    assert_eq!(sharing["partner"], Value::Null);
+    assert_eq!(sharing["partner_enabled"], false);
+    let points: i64 = sqlx::query_scalar("SELECT count(*) FROM locations")
+        .fetch_one(&pool)
+        .await
+        .expect("read retained points");
+    assert_eq!(points, 0);
+}
+
+#[sqlx::test]
 async fn websocket_carries_only_authorized_invalidations(pool: PgPool) {
     use futures_util::StreamExt;
     use std::time::Duration;
