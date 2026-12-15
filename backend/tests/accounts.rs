@@ -7,6 +7,7 @@ use dateapp_api::{AppState, app};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 async fn call(
     api: &Router,
@@ -954,4 +955,765 @@ async fn websocket_carries_only_authorized_invalidations(pool: PgPool) {
         .is_err()
     );
     server.abort();
+}
+
+async fn me_status(api: &Router, token: &str) -> StatusCode {
+    call(api, Method::GET, "/v1/me", Value::Null, Some(token))
+        .await
+        .0
+}
+
+async fn paired(api: &Router, token: &str) -> bool {
+    call(api, Method::GET, "/v1/couple", Value::Null, Some(token))
+        .await
+        .0
+        == StatusCode::OK
+}
+
+#[sqlx::test]
+async fn replaced_unknown_and_case_mismatched_invitations_do_not_pair(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    let first = invite(&api, &a).await["code"]
+        .as_str()
+        .expect("code")
+        .to_owned();
+    let second = invite(&api, &a).await["code"]
+        .as_str()
+        .expect("code")
+        .to_owned();
+    assert_ne!(first, second);
+    let not_found = (StatusCode::NOT_FOUND, json!({"error": "not_found"}));
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": first}),
+            Some(&b)
+        )
+        .await,
+        not_found
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": "AAAAAAAAAAAAAAAAAAAAAAAA"}),
+            Some(&b)
+        )
+        .await,
+        not_found
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": "too-short"}),
+            Some(&b)
+        )
+        .await,
+        not_found
+    );
+    let mut flipped = second.clone();
+    let (position, letter) = flipped
+        .char_indices()
+        .find(|(_, ch)| ch.is_ascii_alphabetic())
+        .expect("invitation contains a letter");
+    let swapped = if letter.is_ascii_lowercase() {
+        letter.to_ascii_uppercase().to_string()
+    } else {
+        letter.to_ascii_lowercase().to_string()
+    };
+    flipped.replace_range(position..position + letter.len_utf8(), &swapped);
+    assert_ne!(flipped, second);
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": flipped}),
+            Some(&b)
+        )
+        .await,
+        not_found
+    );
+    assert!(!paired(&api, &a).await && !paired(&api, &b).await);
+    // Surrounding whitespace from a copied code is trimmed before lookup.
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": format!("  {second}\n")}),
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert!(paired(&api, &a).await && paired(&api, &b).await);
+    // A consumed code is gone for everyone, including the account that used it.
+    for token in [&b, &c] {
+        assert_eq!(
+            call(
+                &api,
+                Method::POST,
+                "/v1/couple/accept",
+                json!({"code": second}),
+                Some(token)
+            )
+            .await,
+            not_found
+        );
+    }
+    assert!(!paired(&api, &c).await);
+}
+
+#[sqlx::test]
+async fn expired_invitation_stays_invalid_until_its_deadline_moves(pool: PgPool) {
+    let api = app(AppState::from_env(pool.clone(), 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    let code = invite(&api, &a).await["code"]
+        .as_str()
+        .expect("code")
+        .to_owned();
+    sqlx::query("UPDATE couple_invitations SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .expect("expire invitation");
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": code}),
+            Some(&b)
+        )
+        .await,
+        (StatusCode::NOT_FOUND, json!({"error": "not_found"}))
+    );
+    assert!(!paired(&api, &a).await && !paired(&api, &b).await);
+    sqlx::query("UPDATE couple_invitations SET expires_at = now() + interval '10 minutes'")
+        .execute(&pool)
+        .await
+        .expect("revive invitation");
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": code}),
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": code}),
+            Some(&c)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[sqlx::test]
+async fn paired_accepter_conflict_does_not_consume_the_invitation(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    let d = create_account(&api, "d@example.test", "Drew").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let code = invite(&api, &c).await["code"]
+        .as_str()
+        .expect("code")
+        .to_owned();
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": code}),
+            Some(&b)
+        )
+        .await,
+        (StatusCode::CONFLICT, json!({"error": "already_paired"}))
+    );
+    // The failed acceptance changed nothing observable.
+    let (_, pair) = call(&api, Method::GET, "/v1/couple", Value::Null, Some(&a)).await;
+    assert_eq!(pair["partner"]["display_name"], "Blair");
+    assert!(!paired(&api, &c).await);
+    // And the invitation survived for a genuinely unpaired account.
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            json!({"code": code}),
+            Some(&d)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (_, pair) = call(&api, Method::GET, "/v1/couple", Value::Null, Some(&c)).await;
+    assert_eq!(pair["partner"]["display_name"], "Drew");
+}
+
+#[sqlx::test]
+async fn concurrent_membership_transitions_have_one_consistent_winner(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let accept = |code: Value, token: &'static str| {
+        let api = api.clone();
+        async move {
+            call(&api, Method::POST, "/v1/couple/accept", code, Some(token))
+                .await
+                .0
+        }
+    };
+    // One account accepting two different invitations at once pairs exactly once.
+    let e = create_account(&api, "e@example.test", "Erin").await;
+    let f = create_account(&api, "f@example.test", "Fran").await;
+    let g = create_account(&api, "g@example.test", "Gail").await;
+    let g_static = Box::leak(g.clone().into_boxed_str());
+    let code_e = invite(&api, &e).await;
+    let code_f = invite(&api, &f).await;
+    let (first, second) = tokio::join!(accept(code_e, g_static), accept(code_f, g_static));
+    let mut statuses = [first, second];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    assert!(paired(&api, &g).await);
+    assert!(paired(&api, &e).await != paired(&api, &f).await);
+    // Generation racing itself leaves exactly the latest code usable.
+    let n = create_account(&api, "n@example.test", "Nora").await;
+    let o = create_account(&api, "o@example.test", "Olga").await;
+    let p = create_account(&api, "p@example.test", "Paul").await;
+    let generate = |token: &'static str| {
+        let api = api.clone();
+        async move {
+            let (status, body) = call(
+                &api,
+                Method::POST,
+                "/v1/couple/invitations",
+                Value::Null,
+                Some(token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            body["code"].as_str().expect("code").to_owned()
+        }
+    };
+    let n_static = Box::leak(n.clone().into_boxed_str());
+    let (code_a, code_b) = tokio::join!(generate(n_static), generate(n_static));
+    assert_ne!(code_a, code_b);
+    let by_o = call(
+        &api,
+        Method::POST,
+        "/v1/couple/accept",
+        json!({"code": code_a}),
+        Some(&o),
+    )
+    .await
+    .0;
+    let by_p = call(
+        &api,
+        Method::POST,
+        "/v1/couple/accept",
+        json!({"code": code_b}),
+        Some(&p),
+    )
+    .await
+    .0;
+    let (winner, loser) = if by_o == StatusCode::CREATED {
+        assert_eq!(by_p, StatusCode::NOT_FOUND);
+        (&o, &p)
+    } else {
+        assert_eq!((by_o, by_p), (StatusCode::NOT_FOUND, StatusCode::CREATED));
+        (&p, &o)
+    };
+    assert!(paired(&api, &n).await && paired(&api, winner).await && !paired(&api, loser).await);
+    // Both partners unlinking at once produces exactly one unlink and no couples.
+    let h = create_account(&api, "h@example.test", "Hugo").await;
+    let i = create_account(&api, "i@example.test", "Iris").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &h).await,
+            Some(&i)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let unlink = |token: &'static str| {
+        let api = api.clone();
+        async move {
+            call(&api, Method::DELETE, "/v1/couple", Value::Null, Some(token))
+                .await
+                .0
+        }
+    };
+    let (hs, is) = (
+        Box::leak(h.clone().into_boxed_str()) as &'static str,
+        Box::leak(i.clone().into_boxed_str()) as &'static str,
+    );
+    let (first, second) = tokio::join!(unlink(hs), unlink(is));
+    let mut statuses = [first, second];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND]);
+    assert!(!paired(&api, &h).await && !paired(&api, &i).await);
+    // Unlink racing an acceptance: whichever serializes second, public state agrees.
+    let j = create_account(&api, "j@example.test", "Juan").await;
+    let k = create_account(&api, "k@example.test", "Kira").await;
+    let l = create_account(&api, "l@example.test", "Lena").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &j).await,
+            Some(&k)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let code_l = invite(&api, &l).await["code"]
+        .as_str()
+        .expect("code")
+        .to_owned();
+    let (js, ks) = (
+        Box::leak(j.clone().into_boxed_str()) as &'static str,
+        Box::leak(k.clone().into_boxed_str()) as &'static str,
+    );
+    let (unlink_status, accept_status) =
+        tokio::join!(unlink(js), accept(json!({"code": code_l}), ks),);
+    assert_eq!(unlink_status, StatusCode::NO_CONTENT);
+    assert!(!paired(&api, &j).await);
+    if accept_status == StatusCode::CREATED {
+        let (_, pair) = call(&api, Method::GET, "/v1/couple", Value::Null, Some(&k)).await;
+        assert_eq!(pair["partner"]["display_name"], "Lena");
+        assert!(paired(&api, &l).await);
+    } else {
+        assert_eq!(accept_status, StatusCode::CONFLICT);
+        assert!(!paired(&api, &k).await && !paired(&api, &l).await);
+        let m = create_account(&api, "m@example.test", "Marta").await;
+        assert_eq!(
+            call(
+                &api,
+                Method::POST,
+                "/v1/couple/accept",
+                json!({"code": code_l}),
+                Some(&m)
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+    }
+}
+
+#[sqlx::test]
+async fn session_expiry_boundaries_and_rotation_reuse_are_enforced(pool: PgPool) {
+    let api = app(AppState::from_env(pool.clone(), 900).expect("test S3 configuration"));
+    register(&api).await;
+    let tokens = login(&api).await;
+    let access = tokens["access_token"].as_str().expect("access");
+    let refresh = tokens["refresh_token"]
+        .as_str()
+        .expect("refresh")
+        .to_owned();
+    let user: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(EMAIL)
+        .fetch_one(&pool)
+        .await
+        .expect("user");
+    assert_eq!(me_status(&api, access).await, StatusCode::OK);
+    // Access expiry alone rejects API access but leaves the session refreshable.
+    sqlx::query(
+        "UPDATE sessions SET access_expires_at = now() - interval '1 second' WHERE user_id = $1",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .expect("expire access");
+    assert_eq!(me_status(&api, access).await, StatusCode::UNAUTHORIZED);
+    let (status, rotated) = call(
+        &api,
+        Method::POST,
+        "/v1/auth/refresh",
+        json!({"refresh_token": refresh}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated_access = rotated["access_token"]
+        .as_str()
+        .expect("rotated access")
+        .to_owned();
+    let rotated_refresh = rotated["refresh_token"]
+        .as_str()
+        .expect("rotated refresh")
+        .to_owned();
+    assert_eq!(me_status(&api, &rotated_access).await, StatusCode::OK);
+    assert_eq!(me_status(&api, access).await, StatusCode::UNAUTHORIZED);
+    // The rotated-away refresh secret is dead even though it was valid moments ago.
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/auth/refresh",
+            json!({"refresh_token": refresh}),
+            None
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    // Near the absolute deadline, a rotation grants no life beyond it.
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() + interval '120 seconds', \
+         access_expires_at = now() + interval '120 seconds' WHERE user_id = $1",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .expect("near absolute expiry");
+    let (status, near) = call(
+        &api,
+        Method::POST,
+        "/v1/auth/refresh",
+        json!({"refresh_token": rotated_refresh}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(matches!(near["expires_in"].as_i64(), Some(1..=120)));
+    let near_refresh = near["refresh_token"]
+        .as_str()
+        .expect("near refresh")
+        .to_owned();
+    assert_eq!(
+        me_status(&api, near["access_token"].as_str().expect("near access")).await,
+        StatusCode::OK
+    );
+    // Logout revokes, repeats harmlessly, and kills both credential kinds.
+    let logout = json!({"refresh_token": near_refresh});
+    assert_eq!(
+        call(&api, Method::POST, "/v1/auth/logout", logout.clone(), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&api, Method::POST, "/v1/auth/logout", logout.clone(), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&api, Method::POST, "/v1/auth/refresh", logout, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        me_status(&api, near["access_token"].as_str().expect("near access")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // Past the absolute deadline neither credential works.
+    let fresh = login(&api).await;
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second', \
+         access_expires_at = now() - interval '1 second' WHERE user_id = $1",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .expect("expire session absolutely");
+    assert_eq!(
+        me_status(&api, fresh["access_token"].as_str().expect("fresh access")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/auth/refresh",
+            json!({"refresh_token": fresh["refresh_token"]}),
+            None
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[sqlx::test]
+async fn login_throttle_window_resets_only_after_its_deadline(pool: PgPool) {
+    let api = app(AppState::from_env(pool.clone(), 900).expect("test S3 configuration"));
+    register(&api).await;
+    for _ in 0..5 {
+        assert_eq!(
+            call(
+                &api,
+                Method::POST,
+                "/v1/auth/login",
+                json!({"email": EMAIL, "password": "incorrect"}),
+                None
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/auth/login",
+            json!({"email": EMAIL, "password": PASSWORD}),
+            None
+        )
+        .await
+        .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    sqlx::query("UPDATE auth_limits SET window_expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .expect("expire throttle windows");
+    assert!(login(&api).await["access_token"].is_string());
+}
+
+#[sqlx::test]
+async fn concurrent_login_attempts_stop_at_the_per_account_limit(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    register(&api).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        let api = api.clone();
+        tasks.spawn(async move {
+            call(
+                &api,
+                Method::POST,
+                "/v1/auth/login",
+                json!({"email": EMAIL, "password": "incorrect"}),
+                None,
+            )
+            .await
+            .0
+        });
+    }
+    let mut statuses = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        statuses.push(joined.expect("login task"));
+    }
+    statuses.sort();
+    let unauthorized = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::UNAUTHORIZED)
+        .count();
+    let throttled = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((unauthorized, throttled), (5, 5));
+}
+
+#[sqlx::test]
+async fn unlink_revokes_shared_access_and_a_new_pair_inherits_nothing(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let c = create_account(&api, "c@example.test", "Casey").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (_, account) = call(&api, Method::GET, "/v1/me", Value::Null, Some(&a)).await;
+    let a_id = account["id"].as_str().expect("account id").to_owned();
+    let bytes = include_bytes!("fixtures/synthetic-gps.jpg");
+    let (status, _, body) = image_call(&api, Method::POST, "/v1/photos", &a, bytes).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let photo_id = serde_json::from_slice::<Value>(&body).expect("photo")["id"]
+        .as_str()
+        .expect("photo id")
+        .to_owned();
+    let photo_path = format!("/v1/photos/{photo_id}");
+    assert_eq!(
+        image_call(&api, Method::PUT, "/v1/me/avatar", &a, bytes)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let avatar_path = format!("/v1/users/{a_id}/avatar");
+    assert_eq!(
+        image_call(&api, Method::GET, &photo_path, &b, b"").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        image_call(&api, Method::GET, &avatar_path, &b, b"").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled": true}),
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude": 3.0, "longitude": 4.0}),
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&api, Method::GET, "/v1/location", Value::Null, Some(&a))
+            .await
+            .1["partner"]["longitude"],
+        4.0
+    );
+    assert_eq!(
+        call(&api, Method::DELETE, "/v1/couple", Value::Null, Some(&a))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    // The backend, not just the UI, closes every shared door.
+    assert_eq!(
+        call(&api, Method::GET, "/v1/couple", Value::Null, Some(&b))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&api, Method::GET, "/v1/photos", Value::Null, Some(&b))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        image_call(&api, Method::GET, &photo_path, &b, b"").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        image_call(&api, Method::GET, &avatar_path, &b, b"").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PATCH,
+            "/v1/couple",
+            json!({"started_on": "2024-01-01"}),
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude": 3.0, "longitude": 4.0}),
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&api, Method::DELETE, "/v1/couple", Value::Null, Some(&b))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    // Conservation is untouched: the owner still reaches their own avatar.
+    assert_eq!(
+        image_call(&api, Method::GET, &avatar_path, &a, b"").await.0,
+        StatusCode::OK
+    );
+    // A later pair starts empty: no photo, avatar or location leaks across.
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &c).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(&api, Method::GET, "/v1/photos", Value::Null, Some(&b)).await,
+        (StatusCode::OK, json!({"items": [], "next_before": null}))
+    );
+    assert_eq!(
+        image_call(&api, Method::GET, &photo_path, &b, b"").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        image_call(&api, Method::GET, &photo_path, &c, b"").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        image_call(&api, Method::GET, &avatar_path, &c, b"").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, sharing) = call(&api, Method::GET, "/v1/location", Value::Null, Some(&c)).await;
+    assert_eq!(sharing["enabled"], false);
+    assert_eq!(sharing["partner"], Value::Null);
+    assert_eq!(sharing["own"], Value::Null);
 }
