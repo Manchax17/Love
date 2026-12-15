@@ -319,6 +319,7 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
     let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     register(&api).await;
     let tokens = login(&api).await;
+    let other_session = login(&api).await;
     let refresh = json!({"refresh_token":tokens["refresh_token"]});
     let rotate = || {
         call(
@@ -364,11 +365,9 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
         .0,
         StatusCode::OK
     );
-    let body = json!({"refresh_token":issued.1["refresh_token"]});
-    assert_eq!(
-        call(&api, Method::POST, "/v1/auth/logout", body.clone(), None).await,
-        (StatusCode::NO_CONTENT, Value::Null)
-    );
+    let logout = |body| call(&api, Method::POST, "/v1/auth/logout", body, None);
+    let acknowledged = (StatusCode::NO_CONTENT, Value::Null);
+    assert_eq!(logout(refresh).await, acknowledged);
     assert_eq!(
         call(
             &api,
@@ -379,14 +378,52 @@ async fn refresh_rotates_and_logout_revokes_access(pool: PgPool) {
         )
         .await
         .0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::OK,
+        "acknowledging a rotated-away refresh does not revoke its replacement"
+    );
+
+    let body = json!({"refresh_token":issued.1["refresh_token"]});
+    assert_eq!(logout(body.clone()).await, acknowledged);
+    assert_eq!(logout(body.clone()).await, acknowledged);
+    let unauthorized = (StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    assert_eq!(
+        call(
+            &api,
+            Method::GET,
+            "/v1/me",
+            Value::Null,
+            issued.1["access_token"].as_str()
+        )
+        .await,
+        unauthorized
     );
     assert_eq!(
-        call(&api, Method::POST, "/v1/auth/refresh", body, None)
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
+        call(&api, Method::POST, "/v1/auth/refresh", body, None).await,
+        unauthorized
     );
+
+    let (status, profile) = call(
+        &api,
+        Method::GET,
+        "/v1/me",
+        Value::Null,
+        other_session["access_token"].as_str(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(profile["email"], EMAIL);
+    let (status, renewed) = call(
+        &api,
+        Method::POST,
+        "/v1/auth/refresh",
+        json!({"refresh_token":other_session["refresh_token"]}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(renewed["access_token"].is_string());
+    assert!(renewed["refresh_token"].is_string());
+    assert_ne!(renewed["refresh_token"], other_session["refresh_token"]);
 }
 
 #[sqlx::test]
@@ -715,6 +752,259 @@ async fn photos_use_private_storage_and_remove_gps_metadata(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn photo_delete_succeeds_when_cleanup_acknowledgement_fails(pool: PgPool) {
+    let state = AppState::from_env(pool.clone(), 900).expect("test S3 configuration");
+    let api = app(state.clone());
+    let owner = create_account(&api, "owner@example.test", "Alex").await;
+    let partner = create_account(&api, "partner@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &owner).await,
+            Some(&partner)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (status, _, body) = image_call(
+        &api,
+        Method::POST,
+        "/v1/photos",
+        &owner,
+        include_bytes!("fixtures/synthetic-gps.jpg"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let photo: Value = serde_json::from_slice(&body).expect("photo metadata");
+    let id = photo["id"].as_str().expect("photo id");
+    let path = format!("/v1/photos/{id}");
+    assert_eq!(
+        image_call(&api, Method::GET, &path, &partner, b"").await.0,
+        StatusCode::OK
+    );
+
+    // Install the fault after upload: only acknowledgement of the isolated cleanup entry fails.
+    // The sequence records attempts even when the DELETE statement rolls back.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE test_cleanup_ack_attempts;
+         CREATE FUNCTION test_fail_cleanup_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM nextval('test_cleanup_ack_attempts');
+             RAISE EXCEPTION 'synthetic cleanup acknowledgement failure';
+         END;
+         $$;
+         CREATE TRIGGER test_fail_cleanup_ack BEFORE DELETE ON object_cleanup
+         FOR EACH ROW EXECUTE FUNCTION test_fail_cleanup_ack();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install isolated acknowledgement fault");
+
+    let (status, _, body) = image_call(&api, Method::DELETE, &path, &owner, b"").await;
+    let not_found = (
+        StatusCode::NOT_FOUND,
+        br#"{"error":"not_found"}"#.as_slice(),
+    );
+    for token in [&owner, &partner] {
+        assert_eq!(
+            call(&api, Method::GET, "/v1/photos", Value::Null, Some(token)).await,
+            (StatusCode::OK, json!({"items":[], "next_before":null}))
+        );
+        let (status, _, body) = image_call(&api, Method::GET, &path, token, b"").await;
+        assert_eq!((status, body.as_ref()), not_found);
+    }
+    let (retry_status, _, retry_body) = image_call(&api, Method::DELETE, &path, &owner, b"").await;
+    assert_eq!((retry_status, retry_body.as_ref()), not_found);
+    let attempts: (i64, bool) =
+        sqlx::query_as("SELECT last_value, is_called FROM test_cleanup_ack_attempts")
+            .fetch_one(&pool)
+            .await
+            .expect("acknowledgement attempts");
+    assert_eq!(attempts, (1, true));
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+        .fetch_one(&pool)
+        .await
+        .expect("retained cleanup entry");
+    assert_eq!(queued, 1);
+
+    // Observe the real maintenance retry through a notification delivered on commit.
+    sqlx::raw_sql(
+        "DROP TRIGGER test_fail_cleanup_ack ON object_cleanup;
+         CREATE FUNCTION test_notify_cleanup_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_notify('test_cleanup_ack', '');
+             RETURN OLD;
+         END;
+         $$;
+         CREATE TRIGGER test_notify_cleanup_ack AFTER DELETE ON object_cleanup
+         FOR EACH ROW EXECUTE FUNCTION test_notify_cleanup_ack();",
+    )
+    .execute(&pool)
+    .await
+    .expect("allow acknowledgement and observe commit");
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .expect("connect test listener");
+    listener
+        .listen("test_cleanup_ack")
+        .await
+        .expect("listen for acknowledgement");
+    let maintenance = tokio::spawn(state.maintain());
+    let acknowledgement =
+        tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
+    maintenance.abort();
+    let _ = maintenance.await;
+    acknowledgement
+        .expect("maintenance acknowledged retained entry")
+        .expect("receive acknowledgement");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+        .fetch_one(&pool)
+        .await
+        .expect("cleanup queue after maintenance retry");
+    assert_eq!(queued, 0);
+
+    assert_eq!(
+        (status, body.as_ref()),
+        (StatusCode::NO_CONTENT, b"".as_slice())
+    );
+}
+
+#[sqlx::test]
+async fn photo_delete_and_shared_cleanup_batch_survive_acknowledgement_failure(pool: PgPool) {
+    let state = AppState::from_env(pool.clone(), 900).expect("test S3 configuration");
+    let api = app(state.clone());
+    let owner = create_account(&api, "owner@example.test", "Alex").await;
+    let partner = create_account(&api, "partner@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &owner).await,
+            Some(&partner)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (status, _, body) = image_call(
+        &api,
+        Method::POST,
+        "/v1/photos",
+        &owner,
+        include_bytes!("fixtures/synthetic-gps.jpg"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_slice::<Value>(&body).expect("photo metadata")["id"]
+        .as_str()
+        .expect("photo id")
+        .to_owned();
+    let object_key: String =
+        sqlx::query_scalar("SELECT object_key FROM photos WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("stored object key");
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_reject_photo_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'synthetic photo acknowledgement failure';
+         END;
+         $$;
+         CREATE TRIGGER test_reject_photo_ack BEFORE DELETE ON object_cleanup
+         FOR EACH ROW WHEN (OLD.object_key LIKE 'photos/%')
+         EXECUTE FUNCTION test_reject_photo_ack();",
+    )
+    .execute(&pool)
+    .await
+    .expect("reject only the photo acknowledgement");
+
+    let (status, _, _) = image_call(
+        &api,
+        Method::DELETE,
+        &format!("/v1/photos/{id}"),
+        &owner,
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE object_cleanup SET eligible_at = now() - interval '2 minutes'")
+        .execute(&pool)
+        .await
+        .expect("place the failed photo acknowledgement first in the batch");
+    let later = format!("test-cleanup-later/{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO object_cleanup (object_key, eligible_at)
+         VALUES ($1, now() - interval '1 minute')",
+    )
+    .bind(&later)
+    .execute(&pool)
+    .await
+    .expect("seed a second eligible entry after the failing one");
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_notify_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_notify('test_cleanup_ack', OLD.object_key);
+             RETURN OLD;
+         END;
+         $$;
+         CREATE TRIGGER test_notify_cleanup AFTER DELETE ON object_cleanup
+         FOR EACH ROW EXECUTE FUNCTION test_notify_cleanup();",
+    )
+    .execute(&pool)
+    .await
+    .expect("notify committed acknowledgements");
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .expect("connect test listener");
+    listener
+        .listen("test_cleanup_ack")
+        .await
+        .expect("listen for acknowledgements");
+
+    // The failing older entry must not stop the later entry in the same maintenance pass.
+    let maintenance = tokio::spawn(state.clone().maintain());
+    let first_ack = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
+    maintenance.abort();
+    let _ = maintenance.await;
+    let first_ack = first_ack
+        .expect("maintenance processed the later entry")
+        .expect("receive acknowledgement");
+    assert_eq!(first_ack.payload(), later);
+    let queued: Vec<String> =
+        sqlx::query_scalar("SELECT object_key FROM object_cleanup ORDER BY eligible_at")
+            .fetch_all(&pool)
+            .await
+            .expect("read retained queue");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0], object_key);
+
+    // Once the fault is gone, a later pass confirms the already deleted object.
+    sqlx::query("DROP TRIGGER test_reject_photo_ack ON object_cleanup")
+        .execute(&pool)
+        .await
+        .expect("remove acknowledgement fault");
+    let maintenance = tokio::spawn(state.maintain());
+    let final_ack = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
+    maintenance.abort();
+    let _ = maintenance.await;
+    let final_ack = final_ack
+        .expect("maintenance confirmed the retained entry")
+        .expect("receive final acknowledgement");
+    assert_eq!(final_ack.payload(), object_key);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+        .fetch_one(&pool)
+        .await
+        .expect("read queue after retry");
+    assert_eq!(remaining, 0);
+}
+
+#[sqlx::test]
 async fn location_requires_consent_and_never_crosses_couples(pool: PgPool) {
     let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
@@ -850,6 +1140,77 @@ async fn location_expiry_removes_the_point_from_public_reads(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn concurrent_location_opt_out_and_update_converge_without_points(pool: PgPool) {
+    let api = app(AppState::from_env(pool.clone(), 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1,"longitude":2}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let opt_out = call(
+        &api,
+        Method::PUT,
+        "/v1/location/preference",
+        json!({"enabled":false}),
+        Some(&a),
+    );
+    let update = call(
+        &api,
+        Method::PUT,
+        "/v1/location",
+        json!({"latitude":3,"longitude":4}),
+        Some(&a),
+    );
+    let (opt_out, update) = tokio::join!(opt_out, update);
+    assert_eq!(opt_out.0, StatusCode::NO_CONTENT);
+    assert!(
+        matches!(update.0, StatusCode::NO_CONTENT | StatusCode::CONFLICT),
+        "a racing update either commits before opt-out or observes disabled consent"
+    );
+    let (_, sharing) = call(&api, Method::GET, "/v1/location", Value::Null, Some(&b)).await;
+    assert_eq!(sharing["partner"], Value::Null);
+    assert_eq!(sharing["partner_enabled"], false);
+    let points: i64 = sqlx::query_scalar("SELECT count(*) FROM locations")
+        .fetch_one(&pool)
+        .await
+        .expect("read retained points");
+    assert_eq!(points, 0);
+}
+
+#[sqlx::test]
 async fn websocket_carries_only_authorized_invalidations(pool: PgPool) {
     use futures_util::StreamExt;
     use std::time::Duration;
@@ -955,6 +1316,345 @@ async fn websocket_carries_only_authorized_invalidations(pool: PgPool) {
         .is_err()
     );
     server.abort();
+}
+
+#[sqlx::test]
+async fn couple_changes_notify_partner_without_crossing_couples(pool: PgPool) {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    let outsider = create_account(&api, "c@example.test", "Casey").await;
+    let other_member = create_account(&api, "d@example.test", "Dana").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &outsider).await,
+            Some(&other_member)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback");
+    let url = format!("ws://{}/v1/events", listener.local_addr().expect("bound"));
+    let router = api.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("websocket server");
+    });
+    let connect = async |token: &str| {
+        let mut request = url.as_str().into_client_request().expect("valid URL");
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let mut socket = connect_async(request)
+            .await
+            .expect("authorized WebSocket")
+            .0;
+        let hello = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("initial event")
+            .expect("message")
+            .expect("valid message");
+        assert_eq!(
+            hello.into_text().expect("text"),
+            r#"{"type":"invalidate","resource":"all"}"#
+        );
+        socket
+    };
+    let mut partner = connect(&b).await;
+    let mut other = connect(&outsider).await;
+
+    let next_text = async |socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >| {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = socket.next().await {
+                if let Message::Text(text) = frame.expect("valid frame") {
+                    return text;
+                }
+            }
+            panic!("socket ended without invalidation");
+        })
+        .await
+        .expect("expected invalidation")
+    };
+
+    assert_eq!(
+        call(
+            &api,
+            Method::PATCH,
+            "/v1/couple",
+            json!({"started_on":"2024-02-29"}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        next_text(&mut partner).await,
+        r#"{"type":"invalidate","resource":"couple"}"#
+    );
+
+    assert_eq!(
+        call(
+            &api,
+            Method::PATCH,
+            "/v1/me",
+            json!({"display_name":"Alex Renamed"}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        next_text(&mut partner).await,
+        r#"{"type":"invalidate","resource":"couple"}"#
+    );
+
+    let (status, _, _) = image_call(
+        &api,
+        Method::PUT,
+        "/v1/me/avatar",
+        &a,
+        include_bytes!("fixtures/synthetic-gps.jpg"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        next_text(&mut partner).await,
+        r#"{"type":"invalidate","resource":"couple"}"#
+    );
+
+    // The outsider belongs to another couple. A later event for that couple is
+    // the synchronization point: events reach every socket in publication
+    // order, so a couple invalidation would arrive before it if it leaked.
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&other_member)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1.0,"longitude":2.0}),
+            Some(&other_member)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let mut outsider_frames = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), other.next())
+            .await
+            .expect("synchronization event")
+            .expect("message")
+            .expect("valid message");
+        if let Message::Text(text) = frame {
+            let synchronized = text == r#"{"type":"invalidate","resource":"location"}"#;
+            outsider_frames.push(text);
+            if synchronized {
+                break;
+            }
+        }
+    }
+    assert!(
+        !outsider_frames
+            .iter()
+            .any(|frame| frame.as_str() == r#"{"type":"invalidate","resource":"couple"}"#),
+        "an unrelated account must not receive couple invalidations"
+    );
+    server.abort();
+}
+
+#[sqlx::test]
+async fn websocket_reconnect_after_restart_resyncs_from_database(pool: PgPool) {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let state = AppState::from_env(pool.clone(), 900).expect("test S3 configuration");
+    let api = app(state.clone());
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1,"longitude":2}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback");
+    let first_url = format!(
+        "ws://{}/v1/events",
+        first.local_addr().expect("bound address")
+    );
+    let first_router = api.clone();
+    let first_server = tokio::spawn(async move {
+        axum::serve(first, first_router)
+            .await
+            .expect("first websocket server");
+    });
+    let connect = async |url: &str| {
+        let mut request = url.into_client_request().expect("valid URL");
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {b}").parse().expect("header"),
+        );
+        let mut socket = connect_async(request)
+            .await
+            .expect("authorized WebSocket")
+            .0;
+        let hello = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("initial event")
+            .expect("message")
+            .expect("valid message");
+        assert_eq!(
+            hello.into_text().expect("text"),
+            r#"{"type":"invalidate","resource":"all"}"#
+        );
+        socket
+    };
+    let first_socket = connect(&first_url).await;
+    drop(first_socket);
+    first_server.abort();
+    let _ = first_server.await;
+
+    // A new process has a fresh in-memory event bus but keeps sessions in PostgreSQL.
+    let restarted = app(AppState::from_env(pool, 900).expect("restarted S3 configuration"));
+    assert_eq!(
+        call(
+            &restarted,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":3,"longitude":4}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback");
+    let second_url = format!(
+        "ws://{}/v1/events",
+        second.local_addr().expect("bound address")
+    );
+    let second_router = restarted.clone();
+    let second_server = tokio::spawn(async move {
+        axum::serve(second, second_router)
+            .await
+            .expect("restarted websocket server");
+    });
+    let mut socket = connect(&second_url).await;
+    let (status, sharing) = call(
+        &restarted,
+        Method::GET,
+        "/v1/location",
+        Value::Null,
+        Some(&b),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sharing["partner"]["longitude"], 4.0,
+        "the client recovers the state changed while disconnected"
+    );
+    assert_eq!(
+        call(
+            &restarted,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":5,"longitude":6}),
+            Some(&a)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let event = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = socket.next().await {
+            if let Message::Text(text) = frame.expect("valid frame") {
+                return text;
+            }
+        }
+        panic!("socket ended without invalidation");
+    })
+    .await
+    .expect("invalidation after restart");
+    assert_eq!(event, r#"{"type":"invalidate","resource":"location"}"#);
+    second_server.abort();
 }
 
 async fn me_status(api: &Router, token: &str) -> StatusCode {

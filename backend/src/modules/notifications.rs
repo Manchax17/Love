@@ -100,11 +100,7 @@ async fn live(
                 if auth_with_hash(&state.pool, &hash).await.is_err() || socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             },
             event = events.recv() => {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                    Err(broadcast::error::RecvError::Lagged(_)) => Event::for_user(user, "all"),
-                };
+                let Some(event) = event_or_resync(event, user) else { break; };
                 if auth_with_hash(&state.pool, &hash).await.is_err() { break; }
                 let allowed = match event.audience {
                     Audience::User(target) => target == user,
@@ -125,4 +121,45 @@ async fn invalidation(socket: &mut WebSocket, resource: &str) -> Result<(), axum
             format!(r#"{{"type":"invalidate","resource":"{resource}"}}"#).into(),
         ))
         .await
+}
+
+/// A closed channel ends the stream; a lagging subscriber falls back to a full
+/// resynchronization of its own resources.
+fn event_or_resync(
+    result: Result<Event, broadcast::error::RecvError>,
+    user: Uuid,
+) -> Option<Event> {
+    match result {
+        Ok(event) => Some(event),
+        Err(broadcast::error::RecvError::Closed) => None,
+        Err(broadcast::error::RecvError::Lagged(_)) => Some(Event::for_user(user, "all")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lagging_subscriber_must_perform_a_full_resync() {
+        let events = Events::new();
+        let mut receiver = events.0.subscribe();
+        for _ in 0..65 {
+            events.publish(Event::for_user(Uuid::new_v4(), "location"));
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+
+        let user = Uuid::new_v4();
+        let resync = event_or_resync(Err(broadcast::error::RecvError::Lagged(65)), user)
+            .expect("a lagging subscriber resynchronizes");
+        assert!(matches!(resync.audience, Audience::User(target) if target == user));
+        assert_eq!(resync.resource, "all");
+        assert!(
+            event_or_resync(Err(broadcast::error::RecvError::Closed), user).is_none(),
+            "a closed channel ends the stream instead of resynchronizing"
+        );
+    }
 }

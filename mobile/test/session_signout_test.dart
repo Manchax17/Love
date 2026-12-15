@@ -193,6 +193,80 @@ void main() {
     },
   );
 
+  for (final (delete, failWrite) in [
+    ('removes record', false),
+    ('reports success but retains record', false),
+    ('throws', true),
+  ]) {
+    test(
+      'Android sign-out with failed floor advance: delete $delete',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        const channel = MethodChannel('app.dateapp.dateapp/session_generation');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        var advances = 0;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'read') return 0;
+          expect(call.method, 'advance');
+          expect(call.arguments, 0);
+          advances++;
+          throw PlatformException(code: 'generation_unavailable');
+        });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(channel, null);
+          debugDefaultTargetPlatformOverride = null;
+        });
+        final storage = _Storage()
+          ..retainOnDelete = delete == 'reports success but retains record'
+          ..failDelete = delete == 'throws'
+          ..failWrite = failWrite;
+        final before = storage.value;
+        var profiles = 0;
+        var logouts = 0;
+        DateApi open() => _api(storage, (options, reply) {
+          switch ((options.path, options.method)) {
+            case ('/v1/me', 'GET'):
+              expect(options.headers['Authorization'], 'Bearer old-access');
+              profiles++;
+              _signedInRoutes(options, reply);
+            case ('/v1/auth/logout', 'POST'):
+              expect(options.data, {'refresh_token': 'old-refresh'});
+              logouts++;
+              _respond(options, reply, 204, null);
+            default:
+              fail('Unexpected fixture route: ${options.path}');
+          }
+        });
+        final api = open();
+        expect((await api.restore())?['id'], 'old');
+        expect(await api.signOut(), (
+          localCleanupConfirmed: false,
+          remoteAcknowledged: true,
+        ));
+        expect(api.sessionScope, isNull);
+        await expectLater(api.accessToken(), throwsStateError);
+        expect(await api.restore(), isNull);
+        expect((advances, storage.deletes), (1, 1));
+
+        if (failWrite) {
+          // Every persistent operation failed; only this process is fenced.
+          expect(storage.writes, 1);
+          expect(storage.value, before);
+        } else {
+          final restarted = open();
+          expect(await restarted.restore(), isNull);
+          expect(restarted.sessionScope, isNull);
+          expect(
+            storage.value,
+            storage.retainOnDelete ? 'rotation-pending' : null,
+          );
+        }
+        expect((profiles, logouts), (1, 1));
+      },
+    );
+  }
+
   for (final hold in ['none', 'refresh response', 'replacement write']) {
     test(
       'Android restart rejects credentials despite delete failure (holding: $hold)',
@@ -395,6 +469,7 @@ class _Storage implements FlutterSecureStorage {
   var deletes = 0;
   var writes = 0;
   var failDelete = false;
+  var retainOnDelete = false;
   var failWrite = false;
   Future<void> Function()? afterWrite;
 
@@ -411,7 +486,7 @@ class _Storage implements FlutterSecureStorage {
         #delete => Future<void>.sync(() {
           deletes++;
           if (failDelete) throw StateError('Secure delete fixture failed');
-          value = null;
+          if (!retainOnDelete) value = null;
         }),
         _ => super.noSuchMethod(invocation),
       };

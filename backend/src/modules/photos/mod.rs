@@ -197,7 +197,13 @@ async fn remove(
     state
         .events
         .publish(super::notifications::Event::for_couple(couple, "photos"));
-    crate::infrastructure::clean_object(&state.pool, &state.storage, &key).await?;
+    // The logical deletion and its cleanup entry have already committed together.
+    if crate::infrastructure::clean_object(&state.pool, &state.storage, &key)
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not confirm cleanup queue acknowledgement after photo deletion");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -217,6 +223,16 @@ async fn put_avatar(
         .bind(user).bind(&key).bind(size).execute(&mut *tx).await?;
     attach(&mut tx, &key).await?;
     tx.commit().await?;
+    let couple: Option<Uuid> =
+        sqlx::query_scalar("SELECT couple_id FROM couple_members WHERE user_id = $1")
+            .bind(user)
+            .fetch_optional(&state.pool)
+            .await?;
+    if let Some(couple) = couple {
+        state
+            .events
+            .publish(super::notifications::Event::for_couple(couple, "couple"));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -4,7 +4,7 @@ The table is the implementation target. The running server serves the implemente
 
 | Method and path | Contract |
 |---|---|
-| `GET /health` | `200 {"status":"ok"}` when PostgreSQL responds, `503 {"error":"unavailable"}` otherwise. No infrastructure details. |
+| `GET /health` | `200 {"status":"ok"}` when PostgreSQL responds within two seconds, `503 {"error":"unavailable"}` otherwise. It does not probe object storage. No infrastructure details. |
 | `POST /v1/auth/register` | `{email,password,password_confirmation,display_name}` → empty `204` both for a newly enrolled account and an already registered email. Submit login separately; registration does not reveal account existence. |
 | `POST /v1/auth/login` | `{email,password}` → `200 {access_token,refresh_token,expires_in}`. |
 | `POST /v1/auth/refresh` | `{refresh_token}` → rotate it and return the same token envelope. |
@@ -14,7 +14,7 @@ The table is the implementation target. The running server serves the implemente
 | `POST /v1/couple/accept` | Accept explicitly with `{code}` to create both memberships. Expired or consumed codes return `404`. One account cannot accept its own code or join another active couple. |
 | `GET`, `PATCH`, `DELETE /v1/couple` | Read `{id,started_on,days_together,partner:{id,display_name}}`; set `{started_on}` (no future date); or unlink both accounts. Without an active couple return `404`. Partner email is never included. |
 | `POST`, `GET /v1/photos` | Upload a JPEG or PNG binary body (8 MiB, max 4096 px per axis, re-encoded JPEG). List `{items:[{id,owner_id,created_at}],next_before}` descending, up to 30. Pass `?before=<encoded cursor>` for the next page or `?received=true` to omit your own uploads. |
-| `GET`, `DELETE /v1/photos/{id}` | Download JPEG bytes without caching, or remove an owned photo. Other couples receive `404`. |
+| `GET`, `DELETE /v1/photos/{id}` | Download JPEG bytes without caching, or remove an owned photo. An empty `204` confirms the logical deletion, not physical removal from private object storage. Other couples receive `404`. |
 | `PUT /v1/me/avatar`, `GET /v1/users/{id}/avatar` | Upload a private profile image; read only the caller's or current partner's image. |
 | `GET /v1/location` | `{enabled,partner_enabled,own,partner,distance_m}` for the authenticated couple. Nullable points contain `{latitude,longitude,updated_at,expires_at}`; expired or disabled points are omitted as `null`. Distance exists only if both points are fresh. |
 | `PUT /v1/location/preference` | `{enabled:bool}`; opting out invalidates the last point. |

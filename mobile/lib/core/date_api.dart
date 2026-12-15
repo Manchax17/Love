@@ -402,7 +402,12 @@ class DateApi {
         if (signingOut && fenced != true) await _writeSessionRecord(null);
         rethrow;
       }
-      if (fenced == false) throw const _RotationStorageError();
+      if (fenced == false) {
+        // A delete acknowledgement does not replace the Android generation
+        // fence. Leave a token-free record if the secure-store write succeeds.
+        await _writeSessionRecord(null);
+        throw const _RotationStorageError();
+      }
       if (!signingOut) {
         _requireLifetime(lifetime);
         _session = null;
