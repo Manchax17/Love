@@ -29,6 +29,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
   StreamSubscription<Position>? _position;
   Timer? _reconnect;
   String? _user;
+  Object? _accountScope;
   bool _active = false;
   bool _locating = false;
   bool _sending = false;
@@ -50,23 +51,27 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
   }
 
   void _account(String? next) {
-    if (_user == next) return;
+    final scope = next == null ? null : ref.read(apiProvider).sessionScope;
+    if (_user == next && identical(_accountScope, scope)) return;
     _stopSocket();
     _stopPosition();
     _user = next;
+    _accountScope = scope;
     _blocked.value = true;
-    if (next != null) {
-      unawaited(_readBlock(next));
+    if (next != null && scope != null) {
+      unawaited(_readBlock(next, scope));
       if (_active) unawaited(_connect());
     }
   }
 
-  Future<void> _readBlock(String user) async {
+  Future<void> _readBlock(String user, Object scope) async {
+    bool current() =>
+        mounted && identical(ref.read(apiProvider).sessionScope, scope);
     try {
       final stored = await locationStorage.read(key: locationPauseKey(user));
-      if (mounted && _user == user) _blocked.value = stored == 'true';
+      if (current()) _blocked.value = stored == 'true';
     } catch (_) {
-      if (mounted && _user == user) {
+      if (current()) {
         _problem(
           'Location is paused: could not verify local privacy settings.',
         );
@@ -108,11 +113,15 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
 
   Future<void> _connect() async {
     if (!_active || _user == null || _socket != null) return;
+    final api = ref.read(apiProvider);
+    final scope = _accountScope;
+    if (scope == null || !identical(scope, api.sessionScope)) return;
     final epoch = ++_socketEpoch;
+    bool current() =>
+        mounted && epoch == _socketEpoch && identical(scope, api.sessionScope);
     try {
-      final api = ref.read(apiProvider);
       final token = await api.accessToken();
-      if (!mounted || epoch != _socketEpoch) return;
+      if (!current()) return;
       final uri = api.origin.replace(
         scheme: api.origin.scheme == 'https' ? 'wss' : 'ws',
         path: '/v1/events',
@@ -125,7 +134,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
       _socket = channel;
       channel.stream.listen(
         (event) {
-          if (!mounted || epoch != _socketEpoch || event is! String) return;
+          if (!current() || event is! String) return;
           try {
             final data = jsonDecode(event);
             if (data is JsonMap &&

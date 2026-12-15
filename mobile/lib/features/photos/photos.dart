@@ -11,6 +11,9 @@ final photoPageProvider = FutureProvider.autoDispose.family<JsonMap, String?>((
   ref,
   before,
 ) async {
+  if (ref.watch(activeSessionScopeProvider) == null) {
+    throw StateError('No active session.');
+  }
   final uri = Uri(
     path: '/v1/photos',
     queryParameters: before == null ? null : {'before': before},
@@ -21,6 +24,7 @@ final photoPageProvider = FutureProvider.autoDispose.family<JsonMap, String?>((
 final latestReceivedProvider = FutureProvider.autoDispose<JsonMap?>((
   ref,
 ) async {
+  if (ref.watch(activeSessionScopeProvider) == null) return null;
   final page =
       (await ref
               .watch(apiProvider)
@@ -34,6 +38,9 @@ final imageProvider = FutureProvider.autoDispose.family<Uint8List, String>((
   ref,
   path,
 ) async {
+  if (ref.watch(activeSessionScopeProvider) == null) {
+    throw StateError('No active session.');
+  }
   final reply = await ref
       .watch(apiProvider)
       .request<Uint8List>(path, responseType: ResponseType.bytes);
