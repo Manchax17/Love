@@ -30,6 +30,10 @@ Session restore leaves credentials intact on temporary failures when reading the
 
 Only a known pre-send failure or a rate-limit rejection permits saving the old credential at the new generation, within the same live session. If the process stops before doing that or before saving replacement credentials, sign-in can be required even if the refresh never reached the server. The Android fence relies on the OS reporting a successful synchronous commit; it is not a guarantee against disk failure or app data loss. If refresh is rejected as unauthorized or the client cannot recover the replacement credentials, sign in again. This does not confirm remote revocation.
 
+**Sign out** in Profile is local first, including when offline. The app returns to Welcome, invalidates work from the old session, stops its foreground location and event connections, and clears its secure-store credentials without waiting for a server reply. Android advances the same generation floor without waiting for any secure-store write already in flight. After the floor commits, a stale record cannot be restored even if serialized credential deletion fails. The app warns when local credential cleanup could not be confirmed; restart protection is not guaranteed if the OS cannot commit the fence and the secure-store cleanup also fails.
+
+When the app has a known refresh credential, it makes one logout request. HTTP 204 acknowledges that idempotent request; it does not prove a particular session row was revoked. If no acknowledgement arrives or a pending rotation makes the previous refresh credential uncertain, the app says remote revocation could not be confirmed. It does not keep a credential to retry logout.
+
 ## Entity relationships
 
 ```mermaid

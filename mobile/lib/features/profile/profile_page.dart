@@ -46,6 +46,23 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
     }
   }
 
+  Future<void> _signOut(SessionController session) async {
+    // Use the app messenger, not this page, which is removed on logout.
+    final messenger = ScaffoldMessenger.of(context);
+    await session.signOut(
+      onResult: (result) {
+        if (!messenger.mounted) return;
+        final local = result.localCleanupConfirmed
+            ? 'Signed out on this device.'
+            : 'Signed out of the app, but stored credentials could not be confirmed cleared.';
+        final remote = result.remoteAcknowledged
+            ? 'The server acknowledged the sign-out request.'
+            : 'Remote revocation could not be confirmed.';
+        messenger.showSnackBar(SnackBar(content: Text('$local $remote')));
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final profile = ref.watch(sessionProvider).value;
@@ -94,7 +111,7 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
               child: const Text('Privacy settings'),
             ),
             OutlinedButton(
-              onPressed: _busy ? null : () => _act(session.signOut),
+              onPressed: _busy ? null : () => _act(() => _signOut(session)),
               child: const Text('Sign out'),
             ),
           ],

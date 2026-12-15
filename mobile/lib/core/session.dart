@@ -65,9 +65,12 @@ class SessionController extends AsyncNotifier<JsonMap?> {
     state = AsyncData(response.data!);
   }
 
-  Future<void> signOut() async {
+  Future<void> signOut({void Function(SignOutResult)? onResult}) async {
     final transition = ++_transition;
-    await _api.signOut();
-    if (transition == _transition) state = const AsyncData(null);
+    final pending = _api.signOut();
+    state = const AsyncData(null);
+
+    final result = await pending;
+    if (ref.mounted && transition == _transition) onResult?.call(result);
   }
 }

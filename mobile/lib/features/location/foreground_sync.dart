@@ -57,6 +57,9 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
     _stopPosition();
     _user = next;
     _accountScope = scope;
+    _sending = false;
+    _problem(null);
+    ScaffoldMessenger.maybeOf(context)?.clearSnackBars();
     _blocked.value = true;
     if (next != null && scope != null) {
       unawaited(_readBlock(next, scope));
@@ -245,6 +248,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
         when now.difference(previous) < const Duration(seconds: 10)) {
       return;
     }
+    final scope = _accountScope;
     _lastSent = now;
     _sending = true;
     try {
@@ -274,7 +278,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
         _problem('Your last fix was not shared.');
       }
     } finally {
-      _sending = false;
+      if (identical(scope, _accountScope)) _sending = false;
     }
   }
 

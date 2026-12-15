@@ -17,6 +17,7 @@ const _configuredOrigin = String.fromEnvironment(
 );
 
 typedef JsonMap = Map<String, dynamic>;
+typedef SignOutResult = ({bool localCleanupConfirmed, bool remoteAcknowledged});
 
 class DateApi {
   DateApi(this._storage, {Dio? client}) : _http = client ?? Dio(_options());
@@ -33,7 +34,9 @@ class DateApi {
   final _sessionLoss = ValueNotifier<Object?>(null);
   Object _lifetime = Object();
   Object? _signInAttempt;
-  bool _closing = false;
+  // An explicit logout must not restore the old slot in this process, even
+  // if neither of the durable cleanup operations succeeds.
+  bool _restoreBlocked = false;
 
   static BaseOptions _options() {
     final origin = Uri.tryParse(_configuredOrigin);
@@ -57,7 +60,7 @@ class DateApi {
 
   Uri get origin => Uri.parse(_http.options.baseUrl);
 
-  Object? get sessionScope => _closing || _session == null ? null : _lifetime;
+  Object? get sessionScope => _session == null ? null : _lifetime;
 
   Listenable get sessionLoss => _sessionLoss;
 
@@ -79,7 +82,6 @@ class DateApi {
   }
 
   Future<JsonMap> signIn(String email, String password) async {
-    if (_closing) throw StateError('Sign-out is already in progress.');
     final attempt = _signInAttempt = Object();
     final response = await _http.post<JsonMap>(
       '/v1/auth/login',
@@ -95,14 +97,16 @@ class DateApi {
       _requireSession(lifetime);
       final profile = await me();
       _requireSession(lifetime);
+      _restoreBlocked = false;
       return profile;
     } catch (_) {
-      if (!_closing && identical(lifetime, _lifetime)) await _clear(lifetime);
+      if (identical(lifetime, _lifetime)) await _clear(lifetime);
       rethrow;
     }
   }
 
   Future<JsonMap?> restore() async {
+    if (_restoreBlocked) return null;
     final lifetime = _beginSession();
     final (saved, floor) = await _withStorage(() async {
       _requireLifetime(lifetime);
@@ -200,25 +204,35 @@ class DateApi {
     }
   }
 
-  Future<void> signOut() async {
-    if (_closing) throw StateError('Sign-out is already in progress.');
-    final lifetime = _lifetime;
-    _signInAttempt = null;
-    _closing = true;
+  Future<SignOutResult> signOut() async {
+    // A pending rotation may already have consumed the old refresh secret.
+    final refresh = _renewing == null ? _session?.refresh : null;
+    final lifetime = _beginSession();
+    _restoreBlocked = true;
+    var localCleanupConfirmed = true;
     try {
-      await _renewing;
-      final current = _session;
-      if (current != null) {
-        await _http.post<void>(
-          '/v1/auth/logout',
-          data: {'refresh_token': current.refresh},
-        );
-      }
-      await _clear(lifetime);
-      _lifetime = Object();
-    } finally {
-      _closing = false;
+      await _clear(lifetime, signingOut: true);
+    } catch (_) {
+      localCleanupConfirmed = false;
     }
+
+    var remoteAcknowledged = false;
+    if (refresh != null) {
+      try {
+        final response = await _http.post<void>(
+          '/v1/auth/logout',
+          data: {'refresh_token': refresh},
+        );
+        // An idempotent 204 acknowledges the request, not a particular row.
+        remoteAcknowledged = response.statusCode == 204;
+      } on DioException {
+        // Local logout has already happened; there is no retry queue.
+      }
+    }
+    return (
+      localCleanupConfirmed: localCleanupConfirmed,
+      remoteAcknowledged: remoteAcknowledged,
+    );
   }
 
   Future<_Session> _renew(Object lifetime) async {
@@ -242,11 +256,7 @@ class DateApi {
       }
       return _withStorage(() async {
         _requireLifetime(lifetime);
-        final next = await _generation('advance', previous.generation);
-        if (next - 1 != previous.generation) {
-          throw const _RotationStorageError();
-        }
-        return next;
+        return _advanceGeneration(previous.generation);
       });
     });
     _requireLifetime(lifetime);
@@ -299,6 +309,12 @@ class DateApi {
     return value;
   }
 
+  static Future<int> _advanceGeneration(int current) async {
+    final next = await _generation('advance', current);
+    if (next - 1 != current) throw const _RotationStorageError();
+    return next;
+  }
+
   Future<T> _withRotationStorage<T>(
     Object lifetime,
     Future<T> Function() action,
@@ -320,7 +336,6 @@ class DateApi {
           error.error is SocketException);
 
   Object _beginSession() {
-    if (_closing) throw StateError('Sign-out is already in progress.');
     _signInAttempt = null;
     _session = null;
     _renewing = null;
@@ -333,7 +348,7 @@ class DateApi {
 
   void _requireSession(Object lifetime) {
     _requireLifetime(lifetime);
-    if (_closing || _session == null) throw StateError('No active session.');
+    if (_session == null) throw StateError('No active session.');
   }
 
   // Native secure storage operations cannot be cancelled once dispatched.
@@ -356,23 +371,42 @@ class DateApi {
         ? session.atGeneration(reserved ?? await _generation('read'))
         : session;
     _requireLifetime(lifetime);
-    await _storage.write(
-      key: _sessionKey,
-      value: saved?.serialize() ?? _rotationPendingRecord,
-    );
+    await _writeSessionRecord(saved);
     _requireLifetime(lifetime);
     if (saved != null) _session = saved;
     return saved;
   });
 
-  Future<void> _clear(Object lifetime) {
+  Future<void> _writeSessionRecord(_Session? session) => _storage.write(
+    key: _sessionKey,
+    value: session?.serialize() ?? _rotationPendingRecord,
+  );
+
+  Future<void> _clear(Object lifetime, {bool signingOut = false}) {
     _requireLifetime(lifetime);
     _session = null;
+    // Fence a native write that has already been dispatched, without waiting
+    // for it. Its generation was set before this logout ended its lifetime.
+    final fence = signingOut && _usesGenerationFloor
+        ? _generation('read')
+              .then(_advanceGeneration)
+              .then((_) => true, onError: (Object _) => false)
+        : null;
     return _withStorage(() async {
-      _requireLifetime(lifetime);
-      await _storage.delete(key: _sessionKey);
-      _requireLifetime(lifetime);
-      _session = null;
+      if (!signingOut) _requireLifetime(lifetime);
+      // Explicit logout owns this slot in the queue even if a login starts.
+      final fenced = fence == null ? null : await fence;
+      try {
+        await _storage.delete(key: _sessionKey);
+      } catch (_) {
+        if (signingOut && fenced != true) await _writeSessionRecord(null);
+        rethrow;
+      }
+      if (fenced == false) throw const _RotationStorageError();
+      if (!signingOut) {
+        _requireLifetime(lifetime);
+        _session = null;
+      }
     });
   }
 }
