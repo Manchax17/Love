@@ -77,6 +77,37 @@ class LocationPoint {
   final DateTime expiresAt;
 }
 
+const locationFixMaxAge = Duration(seconds: 60);
+const locationFixClockLead = Duration(seconds: 5);
+const locationSendInterval = Duration(seconds: 10);
+
+/// Accepts only fresh, strictly newer fixes and avoids parallel upload bursts.
+class LocationFixGate {
+  DateTime? _lastCapturedAt;
+  DateTime? _lastAttemptAt;
+
+  bool shouldSend(DateTime capturedAt, DateTime now) {
+    if (capturedAt.isAfter(now.add(locationFixClockLead))) return false;
+    if (now.difference(capturedAt) > locationFixMaxAge) return false;
+    if (_lastCapturedAt case final previous?
+        when !capturedAt.isAfter(previous)) {
+      return false;
+    }
+    if (_lastAttemptAt case final previous?
+        when now.difference(previous) < locationSendInterval) {
+      return false;
+    }
+    _lastCapturedAt = capturedAt;
+    _lastAttemptAt = now;
+    return true;
+  }
+
+  void reset() {
+    _lastCapturedAt = null;
+    _lastAttemptAt = null;
+  }
+}
+
 final locationBlockProvider = Provider<ValueNotifier<bool>>((ref) {
   final notifier = ValueNotifier(true);
   ref.onDispose(notifier.dispose);

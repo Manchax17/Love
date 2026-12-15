@@ -15,9 +15,50 @@ import '../couple/couple_page.dart';
 import '../photos/photos.dart';
 import 'location_state.dart';
 
+abstract interface class EventSocket {
+  Stream<dynamic> get stream;
+  Future<void> get ready;
+  Future<void> close();
+}
+
+typedef EventSocketConnector = Future<EventSocket> Function(
+  Uri uri,
+  Map<String, String> headers,
+);
+
+class _WebSocketAdapter implements EventSocket {
+  _WebSocketAdapter(this._channel);
+  final IOWebSocketChannel _channel;
+
+  @override
+  Stream<dynamic> get stream => _channel.stream;
+
+  @override
+  Future<void> get ready => _channel.ready;
+
+  @override
+  Future<void> close() => _channel.sink.close();
+}
+
+Future<EventSocket> connectEventSocket(
+  Uri uri,
+  Map<String, String> headers,
+) async => _WebSocketAdapter(
+  IOWebSocketChannel.connect(
+    uri,
+    headers: headers,
+    connectTimeout: const Duration(seconds: 8),
+  ),
+);
+
 class ForegroundSync extends ConsumerStatefulWidget {
-  const ForegroundSync({super.key, required this.child});
+  const ForegroundSync({
+    super.key,
+    required this.child,
+    this.connectSocket = connectEventSocket,
+  });
   final Widget child;
+  final EventSocketConnector connectSocket;
 
   @override
   ConsumerState<ForegroundSync> createState() => _ForegroundSyncState();
@@ -25,7 +66,7 @@ class ForegroundSync extends ConsumerStatefulWidget {
 
 class _ForegroundSyncState extends ConsumerState<ForegroundSync>
     with WidgetsBindingObserver {
-  IOWebSocketChannel? _socket;
+  EventSocket? _socket;
   StreamSubscription<Position>? _position;
   Timer? _reconnect;
   String? _user;
@@ -33,7 +74,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
   bool _active = false;
   bool _locating = false;
   bool _sending = false;
-  DateTime? _lastSent;
+  final _fixGate = LocationFixGate();
   int _socketEpoch = 0;
   int _locationEpoch = 0;
   late final ValueNotifier<bool> _blocked;
@@ -58,6 +99,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
     _user = next;
     _accountScope = scope;
     _sending = false;
+    _fixGate.reset();
     _problem(null);
     ScaffoldMessenger.maybeOf(context)?.clearSnackBars();
     _blocked.value = true;
@@ -129,11 +171,13 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
         scheme: api.origin.scheme == 'https' ? 'wss' : 'ws',
         path: '/v1/events',
       );
-      final channel = IOWebSocketChannel.connect(
-        uri,
-        headers: {'Authorization': 'Bearer $token'},
-        connectTimeout: const Duration(seconds: 8),
-      );
+      final channel = await widget.connectSocket(uri, {
+        'Authorization': 'Bearer $token',
+      });
+      if (!current()) {
+        unawaited(channel.close().then<void>((_) {}, onError: (Object _) {}));
+        return;
+      }
       _socket = channel;
       channel.stream.listen(
         (event) {
@@ -175,9 +219,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
     final channel = _socket;
     _socket = null;
     if (channel != null) {
-      unawaited(
-        channel.sink.close().then<void>((_) {}, onError: (Object _) {}),
-      );
+      unawaited(channel.close().then<void>((_) {}, onError: (Object _) {}));
     }
   }
 
@@ -243,13 +285,8 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
         epoch != _locationEpoch) {
       return;
     }
-    final now = DateTime.now();
-    if (_lastSent case final previous?
-        when now.difference(previous) < const Duration(seconds: 10)) {
-      return;
-    }
+    if (!_fixGate.shouldSend(position.timestamp, DateTime.now())) return;
     final scope = _accountScope;
-    _lastSent = now;
     _sending = true;
     try {
       await ref
@@ -285,7 +322,7 @@ class _ForegroundSyncState extends ConsumerState<ForegroundSync>
   void _stopPosition() {
     _locationEpoch++;
     _locating = false;
-    _lastSent = null;
+    _fixGate.reset();
     final position = _position;
     _position = null;
     if (position != null) unawaited(position.cancel());
