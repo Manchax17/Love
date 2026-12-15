@@ -715,6 +715,127 @@ async fn photos_use_private_storage_and_remove_gps_metadata(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn photo_delete_succeeds_when_cleanup_acknowledgement_fails(pool: PgPool) {
+    let state = AppState::from_env(pool.clone(), 900).expect("test S3 configuration");
+    let api = app(state.clone());
+    let owner = create_account(&api, "owner@example.test", "Alex").await;
+    let partner = create_account(&api, "partner@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &owner).await,
+            Some(&partner)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (status, _, body) = image_call(
+        &api,
+        Method::POST,
+        "/v1/photos",
+        &owner,
+        include_bytes!("fixtures/synthetic-gps.jpg"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let photo: Value = serde_json::from_slice(&body).expect("photo metadata");
+    let id = photo["id"].as_str().expect("photo id");
+    let path = format!("/v1/photos/{id}");
+    assert_eq!(
+        image_call(&api, Method::GET, &path, &partner, b"").await.0,
+        StatusCode::OK
+    );
+
+    // Install the fault after upload: only acknowledgement of the isolated cleanup entry fails.
+    // The sequence records attempts even when the DELETE statement rolls back.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE test_cleanup_ack_attempts;
+         CREATE FUNCTION test_fail_cleanup_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM nextval('test_cleanup_ack_attempts');
+             RAISE EXCEPTION 'synthetic cleanup acknowledgement failure';
+         END;
+         $$;
+         CREATE TRIGGER test_fail_cleanup_ack BEFORE DELETE ON object_cleanup
+         FOR EACH ROW EXECUTE FUNCTION test_fail_cleanup_ack();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install isolated acknowledgement fault");
+
+    let (status, _, body) = image_call(&api, Method::DELETE, &path, &owner, b"").await;
+    let not_found = (
+        StatusCode::NOT_FOUND,
+        br#"{"error":"not_found"}"#.as_slice(),
+    );
+    for token in [&owner, &partner] {
+        assert_eq!(
+            call(&api, Method::GET, "/v1/photos", Value::Null, Some(token)).await,
+            (StatusCode::OK, json!({"items":[], "next_before":null}))
+        );
+        let (status, _, body) = image_call(&api, Method::GET, &path, token, b"").await;
+        assert_eq!((status, body.as_ref()), not_found);
+    }
+    let (retry_status, _, retry_body) = image_call(&api, Method::DELETE, &path, &owner, b"").await;
+    assert_eq!((retry_status, retry_body.as_ref()), not_found);
+    let attempts: (i64, bool) =
+        sqlx::query_as("SELECT last_value, is_called FROM test_cleanup_ack_attempts")
+            .fetch_one(&pool)
+            .await
+            .expect("acknowledgement attempts");
+    assert_eq!(attempts, (1, true));
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+        .fetch_one(&pool)
+        .await
+        .expect("retained cleanup entry");
+    assert_eq!(queued, 1);
+
+    // Observe the real maintenance retry through a notification delivered on commit.
+    sqlx::raw_sql(
+        "DROP TRIGGER test_fail_cleanup_ack ON object_cleanup;
+         CREATE FUNCTION test_notify_cleanup_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_notify('test_cleanup_ack', '');
+             RETURN OLD;
+         END;
+         $$;
+         CREATE TRIGGER test_notify_cleanup_ack AFTER DELETE ON object_cleanup
+         FOR EACH ROW EXECUTE FUNCTION test_notify_cleanup_ack();",
+    )
+    .execute(&pool)
+    .await
+    .expect("allow acknowledgement and observe commit");
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .expect("connect test listener");
+    listener
+        .listen("test_cleanup_ack")
+        .await
+        .expect("listen for acknowledgement");
+    let maintenance = tokio::spawn(state.maintain());
+    let acknowledgement =
+        tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
+    maintenance.abort();
+    let _ = maintenance.await;
+    acknowledgement
+        .expect("maintenance acknowledged retained entry")
+        .expect("receive acknowledgement");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+        .fetch_one(&pool)
+        .await
+        .expect("cleanup queue after maintenance retry");
+    assert_eq!(queued, 0);
+
+    assert_eq!(
+        (status, body.as_ref()),
+        (StatusCode::NO_CONTENT, b"".as_slice())
+    );
+}
+
+#[sqlx::test]
 async fn location_requires_consent_and_never_crosses_couples(pool: PgPool) {
     let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
