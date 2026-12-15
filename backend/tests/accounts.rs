@@ -873,6 +873,136 @@ async fn photo_delete_succeeds_when_cleanup_acknowledgement_fails(pool: PgPool) 
 }
 
 #[sqlx::test]
+async fn photo_delete_and_shared_cleanup_batch_survive_acknowledgement_failure(pool: PgPool) {
+    let state = AppState::from_env(pool.clone(), 900).expect("test S3 configuration");
+    let api = app(state.clone());
+    let owner = create_account(&api, "owner@example.test", "Alex").await;
+    let partner = create_account(&api, "partner@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &owner).await,
+            Some(&partner)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (status, _, body) = image_call(
+        &api,
+        Method::POST,
+        "/v1/photos",
+        &owner,
+        include_bytes!("fixtures/synthetic-gps.jpg"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_slice::<Value>(&body).expect("photo metadata")["id"]
+        .as_str()
+        .expect("photo id")
+        .to_owned();
+    let object_key: String = sqlx::query_scalar("SELECT object_key FROM photos WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .expect("stored object key");
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_reject_photo_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'synthetic photo acknowledgement failure';
+         END;
+         $$;
+         CREATE TRIGGER test_reject_photo_ack BEFORE DELETE ON object_cleanup
+         FOR EACH ROW WHEN (OLD.object_key LIKE 'photos/%')
+         EXECUTE FUNCTION test_reject_photo_ack();",
+    )
+    .execute(&pool)
+    .await
+    .expect("reject only the photo acknowledgement");
+
+    let (status, _, _) = image_call(
+        &api,
+        Method::DELETE,
+        &format!("/v1/photos/{id}"),
+        &owner,
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE object_cleanup SET eligible_at = now() - interval '2 minutes'")
+        .execute(&pool)
+        .await
+        .expect("place the failed photo acknowledgement first in the batch");
+    let later = format!("test-cleanup-later/{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO object_cleanup (object_key, eligible_at)
+         VALUES ($1, now() - interval '1 minute')",
+    )
+    .bind(&later)
+    .execute(&pool)
+    .await
+    .expect("seed a second eligible entry after the failing one");
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_notify_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_notify('test_cleanup_ack', OLD.object_key);
+             RETURN OLD;
+         END;
+         $$;
+         CREATE TRIGGER test_notify_cleanup AFTER DELETE ON object_cleanup
+         FOR EACH ROW EXECUTE FUNCTION test_notify_cleanup();",
+    )
+    .execute(&pool)
+    .await
+    .expect("notify committed acknowledgements");
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .expect("connect test listener");
+    listener
+        .listen("test_cleanup_ack")
+        .await
+        .expect("listen for acknowledgements");
+
+    // The failing older entry must not stop the later entry in the same maintenance pass.
+    let maintenance = tokio::spawn(state.clone().maintain());
+    let first_ack = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
+    maintenance.abort();
+    let _ = maintenance.await;
+    let first_ack = first_ack
+        .expect("maintenance processed the later entry")
+        .expect("receive acknowledgement");
+    assert_eq!(first_ack.payload(), later);
+    let queued: Vec<String> =
+        sqlx::query_scalar("SELECT object_key FROM object_cleanup ORDER BY eligible_at")
+            .fetch_all(&pool)
+            .await
+            .expect("read retained queue");
+    assert_eq!(queued, [object_key.clone()]);
+
+    // Once the fault is gone, a later pass confirms the already deleted object.
+    sqlx::query("DROP TRIGGER test_reject_photo_ack ON object_cleanup")
+        .execute(&pool)
+        .await
+        .expect("remove acknowledgement fault");
+    let maintenance = tokio::spawn(state.maintain());
+    let final_ack = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
+    maintenance.abort();
+    let _ = maintenance.await;
+    let final_ack = final_ack
+        .expect("maintenance confirmed the retained entry")
+        .expect("receive final acknowledgement");
+    assert_eq!(final_ack.payload(), object_key);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM object_cleanup")
+        .fetch_one(&pool)
+        .await
+        .expect("read queue after retry");
+    assert_eq!(remaining, 0);
+}
+
+#[sqlx::test]
 async fn location_requires_consent_and_never_crosses_couples(pool: PgPool) {
     let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
     let a = create_account(&api, "a@example.test", "Alex").await;
