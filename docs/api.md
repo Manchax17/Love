@@ -4,7 +4,7 @@ The table is the implementation target. The running server serves the implemente
 
 | Method and path | Contract |
 |---|---|
-| `GET /health` | `200 {"status":"ok"}` when PostgreSQL responds, `503 {"error":"unavailable"}` otherwise. No infrastructure details. |
+| `GET /health` | `200 {"status":"ok"}` when PostgreSQL responds within two seconds, `503 {"error":"unavailable"}` otherwise. It does not probe object storage. No infrastructure details. |
 | `POST /v1/auth/register` | `{email,password,password_confirmation,display_name}` → empty `204` both for a newly enrolled account and an already registered email. Submit login separately; registration does not reveal account existence. |
 | `POST /v1/auth/login` | `{email,password}` → `200 {access_token,refresh_token,expires_in}`. |
 | `POST /v1/auth/refresh` | `{refresh_token}` → rotate it and return the same token envelope. |

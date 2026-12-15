@@ -27,6 +27,15 @@ impl Storage {
         if access.is_empty() || secret.is_empty() {
             return Err("S3 credentials must not be empty");
         }
+        Self::build(endpoint, access, secret, local_http)
+    }
+
+    fn build(
+        endpoint: String,
+        access: String,
+        secret: String,
+        local_http: bool,
+    ) -> Result<Self, &'static str> {
         AmazonS3Builder::new()
             .with_region(env::var("S3_REGION").unwrap_or_else(|_| "garage".into()))
             .with_bucket_name(
@@ -41,6 +50,17 @@ impl Storage {
             .build()
             .map(Self)
             .map_err(|_| "could not configure S3 storage")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unavailable_for_tests() -> Self {
+        Self::build(
+            "http://127.0.0.1:9".into(),
+            "synthetic-access".into(),
+            "synthetic-secret".into(),
+            true,
+        )
+        .expect("valid unavailable test storage")
     }
 
     pub async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), ApiError> {

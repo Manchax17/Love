@@ -47,6 +47,12 @@ When the app has a known refresh credential, it makes one logout request. HTTP 2
 
 These checks are not a single authorization check at response time. They do not cancel every in-flight request or recover data already delivered to a device. No PostgreSQL transaction is held open across a Garage request in these paths.
 
+## Availability and degradation
+
+`GET /health` is a PostgreSQL readiness probe bounded by a two-second timeout. It returns `200 {"status":"ok"}` when the database answers, and `503 {"error":"unavailable"}` when it is unreachable, closed, or its pool cannot provide a connection in time. It intentionally does not probe Garage and stays `200` during an object-store outage. The current local deployment has no process supervisor or load balancer consuming a separate liveness probe, so no extra endpoint is exposed merely by convention.
+
+When Garage is unavailable, PostgreSQL-backed flows continue: registration, sign-in, refresh, logout, profile and couple management, location preference and sharing, and WebSocket invalidations. Private media operations degrade explicitly: photo and avatar uploads fail with `503 {"error":"storage_unavailable"}` before the database commits private media, reads of stored objects fail with the same error, and maintenance keeps failed cleanup entries queued for a later pass. A failed upload may leave a staged cleanup entry for an object that was never stored; the normal queue pass acknowledges that absent object later. These failures do not make `/health` unready, and readiness does not claim media availability.
+
 ## Entity relationships
 
 ```mermaid
