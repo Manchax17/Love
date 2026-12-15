@@ -903,11 +903,12 @@ async fn photo_delete_and_shared_cleanup_batch_survive_acknowledgement_failure(p
         .as_str()
         .expect("photo id")
         .to_owned();
-    let object_key: String = sqlx::query_scalar("SELECT object_key FROM photos WHERE id = $1::uuid")
-        .bind(&id)
-        .fetch_one(&pool)
-        .await
-        .expect("stored object key");
+    let object_key: String =
+        sqlx::query_scalar("SELECT object_key FROM photos WHERE id = $1::uuid")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("stored object key");
 
     sqlx::raw_sql(
         "CREATE FUNCTION test_reject_photo_ack() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -980,7 +981,8 @@ async fn photo_delete_and_shared_cleanup_batch_survive_acknowledgement_failure(p
             .fetch_all(&pool)
             .await
             .expect("read retained queue");
-    assert_eq!(queued, [object_key.clone()]);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0], object_key);
 
     // Once the fault is gone, a later pass confirms the already deleted object.
     sqlx::query("DROP TRIGGER test_reject_photo_ack ON object_cleanup")
