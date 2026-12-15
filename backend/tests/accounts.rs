@@ -1330,6 +1330,7 @@ async fn couple_changes_notify_partner_without_crossing_couples(pool: PgPool) {
     let a = create_account(&api, "a@example.test", "Alex").await;
     let b = create_account(&api, "b@example.test", "Blair").await;
     let outsider = create_account(&api, "c@example.test", "Casey").await;
+    let other_member = create_account(&api, "d@example.test", "Dana").await;
     assert_eq!(
         call(
             &api,
@@ -1337,6 +1338,18 @@ async fn couple_changes_notify_partner_without_crossing_couples(pool: PgPool) {
             "/v1/couple/accept",
             invite(&api, &a).await,
             Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &outsider).await,
+            Some(&other_member)
         )
         .await
         .0,
@@ -1439,17 +1452,52 @@ async fn couple_changes_notify_partner_without_crossing_couples(pool: PgPool) {
         r#"{"type":"invalidate","resource":"couple"}"#
     );
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), async {
-            while let Some(frame) = other.next().await {
-                if let Message::Text(_) = frame.expect("valid frame") {
-                    return;
-                }
-            }
-            panic!("outsider socket closed");
-        })
+    // The outsider belongs to another couple. A later event for that couple is
+    // the synchronization point: events reach every socket in publication
+    // order, so a couple invalidation would arrive before it if it leaked.
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location/preference",
+            json!({"enabled":true}),
+            Some(&other_member)
+        )
         .await
-        .is_err(),
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &api,
+            Method::PUT,
+            "/v1/location",
+            json!({"latitude":1.0,"longitude":2.0}),
+            Some(&other_member)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let mut outsider_frames = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), other.next())
+            .await
+            .expect("synchronization event")
+            .expect("message")
+            .expect("valid message");
+        if let Message::Text(text) = frame {
+            let synchronized = text == r#"{"type":"invalidate","resource":"location"}"#;
+            outsider_frames.push(text);
+            if synchronized {
+                break;
+            }
+        }
+    }
+    assert!(
+        !outsider_frames
+            .iter()
+            .any(|frame| frame.as_str() == r#"{"type":"invalidate","resource":"couple"}"#),
         "an unrelated account must not receive couple invalidations"
     );
     server.abort();
