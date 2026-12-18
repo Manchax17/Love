@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dateapp/core/date_api.dart';
@@ -88,7 +89,7 @@ JsonMap _photo(String id, String owner, String date) => {
 };
 
 class _FakeApi extends DateApi {
-  _FakeApi(this._older)
+  _FakeApi(this._older, {this.deleteGate})
     : super(
         const FlutterSecureStorage(),
         client: Dio(BaseOptions(baseUrl: 'http://127.0.0.1:3000')),
@@ -96,6 +97,8 @@ class _FakeApi extends DateApi {
 
   static final scope = Object();
   final JsonMap _older;
+  final Future<void> Function()? deleteGate;
+  var deleteCalls = 0;
 
   @override
   Object? get sessionScope => scope;
@@ -111,6 +114,11 @@ class _FakeApi extends DateApi {
     String? contentType,
     ResponseType? responseType,
   }) async {
+    if (method == 'DELETE') {
+      deleteCalls++;
+      await deleteGate?.call();
+      return Response<T>(requestOptions: RequestOptions(path: path));
+    }
     final payload = path.contains('before=cursor-1')
         ? _older
         : <String, dynamic>{};
@@ -198,5 +206,76 @@ void main() {
     await tester.tap(find.text('More photos'));
     await tester.pumpAndSettle();
     expect(find.text('2026-01-01'), findsOneWidget);
+  });
+  testWidgets('delete cannot be duplicated while its request is in flight', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.view.physicalSize = const Size(1080, 4200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var firstPage = <String, dynamic>{
+      'items': [_photo('photo-own', 'user-a', '2026-01-04')],
+      'next_before': null,
+    };
+    final gate = Completer<void>();
+    final api = _FakeApi({
+      'items': <Object>[],
+      'next_before': null,
+    }, deleteGate: () => gate.future);
+    final container = ProviderContainer(
+      overrides: [
+        apiProvider.overrideWithValue(api),
+        sessionProvider.overrideWith(_FakeSession.new),
+        coupleProvider.overrideWith(
+          (ref) async => {
+            'id': 'couple-1',
+            'started_on': null,
+            'days_together': null,
+            'partner': {'id': 'user-b', 'display_name': 'Blair'},
+          },
+        ),
+        photoPageProvider.overrideWith((ref, before) async => firstPage),
+        latestReceivedProvider.overrideWith((ref) async => null),
+        imageProvider.overrideWith((ref, path) async => _tinyPng),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: GalleryPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('2026-01-04'), findsOneWidget);
+
+    await tester.tap(find.text('Delete own photo'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(api.deleteCalls, 1);
+    expect(
+      tester
+          .widget<TextButton>(
+            find.widgetWithText(TextButton, 'Delete own photo'),
+          )
+          .onPressed,
+      isNull,
+    );
+
+    // A second tap must not open another confirmation or request.
+    await tester.tap(find.text('Delete own photo'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.text('Delete your photo?'), findsNothing);
+
+    firstPage = {'items': <Object>[], 'next_before': null};
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(api.deleteCalls, 1);
+    expect(find.text('2026-01-04'), findsNothing);
   });
 }

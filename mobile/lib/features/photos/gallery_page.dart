@@ -43,6 +43,7 @@ class _AlbumState extends ConsumerState<_Album> {
   bool _paged = false;
   bool _busy = false;
   int _generation = 0;
+  final _deleting = <String>{};
   List<String>? _firstPageIds;
 
   static List<String> _idsOf(JsonMap page) =>
@@ -88,6 +89,7 @@ class _AlbumState extends ConsumerState<_Album> {
   }
 
   Future<void> _delete(String id) async {
+    if (_deleting.contains(id)) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -106,6 +108,7 @@ class _AlbumState extends ConsumerState<_Album> {
       ),
     );
     if (confirmed != true || !mounted) return;
+    setState(() => _deleting.add(id));
     try {
       await ref
           .read(apiProvider)
@@ -121,6 +124,8 @@ class _AlbumState extends ConsumerState<_Album> {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(safeError(error))));
       }
+    } finally {
+      if (mounted) setState(() => _deleting.remove(id));
     }
   }
 
@@ -211,7 +216,9 @@ class _AlbumState extends ConsumerState<_Album> {
                     Text((photo['created_at'] as String).split('T').first),
                     if (photo['owner_id'] == mine)
                       TextButton(
-                        onPressed: () => _delete(photo['id'] as String),
+                        onPressed: _deleting.contains(photo['id'])
+                            ? null
+                            : () => _delete(photo['id'] as String),
                         child: const Text('Delete own photo'),
                       ),
                   ],
