@@ -2664,3 +2664,157 @@ async fn image_validation_rejects_empty_truncated_and_oversized_inputs(pool: PgP
     assert_eq!(kind.as_deref(), Some("image/jpeg"));
     assert!(image.starts_with(&[0xff, 0xd8]));
 }
+
+#[sqlx::test]
+async fn avatar_failure_keeps_previous_and_concurrent_replacements_converge(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let fixture: &'static [u8] = include_bytes!("fixtures/synthetic-gps.jpg");
+    let avatar_path = format!("/v1/users/{}/avatar", {
+        call(&api, Method::GET, "/v1/me", Value::Null, Some(&a))
+            .await
+            .1["id"]
+            .as_str()
+            .expect("own id")
+            .to_owned()
+    });
+    assert_eq!(
+        image_call(&api, Method::PUT, "/v1/me/avatar", &a, fixture)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, first) = image_call(&api, Method::GET, &avatar_path, &b, b"").await;
+    assert!(first.starts_with(&[0xff, 0xd8]));
+
+    // A replacement that fails validation never disturbs the current avatar.
+    assert_eq!(
+        image_call(&api, Method::PUT, "/v1/me/avatar", &a, b"not an image")
+            .await
+            .0,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let (status, _, after_failure) = image_call(&api, Method::GET, &avatar_path, &b, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_failure, first);
+
+    // Simultaneous replacements both commit; the avatar that remains is one
+    // of them, readable by the partner, never a missing object.
+    let png: &'static [u8] = include_bytes!("fixtures/synthetic.png");
+    let (one, two) = tokio::join!(
+        image_call(&api, Method::PUT, "/v1/me/avatar", &a, fixture),
+        image_call(&api, Method::PUT, "/v1/me/avatar", &a, png),
+    );
+    assert_eq!(one.0, StatusCode::NO_CONTENT);
+    assert_eq!(two.0, StatusCode::NO_CONTENT);
+    let (status, _, current) = image_call(&api, Method::GET, &avatar_path, &b, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(current.starts_with(&[0xff, 0xd8]));
+}
+
+#[sqlx::test]
+async fn simultaneous_photo_uploads_publish_distinct_objects(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let fixture: &'static [u8] = include_bytes!("fixtures/synthetic-gps.jpg");
+    let png: &'static [u8] = include_bytes!("fixtures/synthetic.png");
+    let (one, two) = tokio::join!(
+        image_call(&api, Method::POST, "/v1/photos", &a, fixture),
+        image_call(&api, Method::POST, "/v1/photos", &a, png),
+    );
+    assert_eq!(one.0, StatusCode::CREATED);
+    assert_eq!(two.0, StatusCode::CREATED);
+    let id_one = serde_json::from_slice::<Value>(&one.2).expect("first metadata")["id"]
+        .as_str()
+        .expect("first id")
+        .to_owned();
+    let id_two = serde_json::from_slice::<Value>(&two.2).expect("second metadata")["id"]
+        .as_str()
+        .expect("second id")
+        .to_owned();
+    assert_ne!(id_one, id_two);
+    for id in [&id_one, &id_two] {
+        assert_eq!(
+            image_call(&api, Method::GET, &format!("/v1/photos/{id}"), &b, b"")
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let (_, listing) = call(&api, Method::GET, "/v1/photos", Value::Null, Some(&b)).await;
+    assert_eq!(listing["items"].as_array().expect("items").len(), 2);
+}
+
+#[sqlx::test]
+async fn exif_orientation_is_applied_to_the_stored_image(pool: PgPool) {
+    fn jpeg_dimensions(bytes: &[u8]) -> (usize, usize) {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            assert_eq!(bytes[i], 0xff, "expected marker at {i}");
+            let marker = bytes[i + 1];
+            if marker == 0xc0 || marker == 0xc2 {
+                let height = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as usize;
+                let width = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as usize;
+                return (width, height);
+            }
+            let skip = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            i += 2 + skip;
+        }
+        panic!("no start-of-frame marker");
+    }
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    // Source is 6x2 with EXIF orientation 6: stored output must be 2x6.
+    let rotated: &'static [u8] = include_bytes!("fixtures/synthetic-rotated.jpg");
+    assert_eq!(jpeg_dimensions(rotated), (6, 2));
+    let (status, _, body) = image_call(&api, Method::POST, "/v1/photos", &a, rotated).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_slice::<Value>(&body).expect("photo metadata")["id"]
+        .as_str()
+        .expect("photo id")
+        .to_owned();
+    let (status, _, stored) =
+        image_call(&api, Method::GET, &format!("/v1/photos/{id}"), &b, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(jpeg_dimensions(&stored), (2, 6));
+    assert!(!stored.windows(6).any(|w| w == b"Exif\0\0"));
+}
