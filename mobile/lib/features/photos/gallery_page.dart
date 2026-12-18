@@ -42,14 +42,35 @@ class _AlbumState extends ConsumerState<_Album> {
   String? _cursor;
   bool _paged = false;
   bool _busy = false;
+  int _generation = 0;
+  List<String>? _firstPageIds;
+
+  static List<String> _idsOf(JsonMap page) =>
+      ((page['items'] as List?) ?? const [])
+          .cast<JsonMap>()
+          .map((item) => '${item['id']}')
+          .toList();
+
+  /// A changed first page supersedes every accumulated older page: it may
+  /// reflect a remote deletion or upload that the local pages cannot see.
+  void _resetPaging(List<String> ids) {
+    _firstPageIds = ids;
+    _generation++;
+    setState(() {
+      _older.clear();
+      _paged = false;
+      _cursor = null;
+    });
+  }
 
   Future<void> _loadMore(String cursor) async {
+    final generation = _generation;
     setState(() => _busy = true);
     try {
       final uri = Uri(path: '/v1/photos', queryParameters: {'before': cursor});
       final result =
           (await ref.read(apiProvider).request<JsonMap>(uri.toString())).data!;
-      if (mounted) {
+      if (mounted && generation == _generation) {
         setState(() {
           _older.addAll((result['items'] as List).cast<JsonMap>());
           _paged = true;
@@ -90,6 +111,7 @@ class _AlbumState extends ConsumerState<_Album> {
           .read(apiProvider)
           .request<void>('/v1/photos/$id', method: 'DELETE');
       if (mounted) {
+        _generation++;
         setState(() => _older.removeWhere((item) => item['id'] == id));
         ref.invalidate(photoPageProvider(null));
         ref.invalidate(latestReceivedProvider);
@@ -104,6 +126,21 @@ class _AlbumState extends ConsumerState<_Album> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(photoPageProvider(null), (_, next) {
+      final page = next.value;
+      if (page == null) return;
+      final ids = _idsOf(page);
+      final seen = _firstPageIds;
+      if (seen == null) {
+        _firstPageIds = ids;
+      } else if (seen.length != ids.length ||
+          !List.generate(
+            ids.length,
+            (i) => seen[i] == ids[i],
+          ).every((e) => e)) {
+        _resetPaging(ids);
+      }
+    });
     final page = ref.watch(photoPageProvider(null));
     return page.when(
       skipLoadingOnRefresh: false,
@@ -132,6 +169,7 @@ class _AlbumState extends ConsumerState<_Album> {
         final mine = ref.watch(sessionProvider).value?['id'];
         return RefreshIndicator(
           onRefresh: () {
+            _generation++;
             setState(() {
               _older.clear();
               _paged = false;
