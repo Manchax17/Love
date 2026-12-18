@@ -2417,3 +2417,250 @@ async fn unlink_revokes_shared_access_and_a_new_pair_inherits_nothing(pool: PgPo
     assert_eq!(sharing["partner"], Value::Null);
     assert_eq!(sharing["own"], Value::Null);
 }
+
+#[sqlx::test]
+async fn gallery_pagination_is_stable_with_ties_cursors_and_mutations(pool: PgPool) {
+    let api = app(AppState::from_env(pool.clone(), 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (id_a, id_b): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT (SELECT id FROM users WHERE email = 'a@example.test'), \
+                (SELECT id FROM users WHERE email = 'b@example.test')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seeded user ids");
+    let token_of = |owner: Uuid| if owner == id_a { &a } else { &b };
+
+    // 35 rows; the six oldest share one timestamp so the 30-item page
+    // boundary cuts through a tie group resolved by id.
+    for i in 0..35 {
+        let owner = if i % 2 == 0 { id_a } else { id_b };
+        let minutes = i.min(5);
+        sqlx::query(
+            "INSERT INTO photos (owner_id, couple_id, object_key, byte_size, created_at) \
+             VALUES ($1, (SELECT couple_id FROM couple_members WHERE user_id = $1), \
+                     'test-page/' || gen_random_uuid()::text, 100, \
+                     timestamptz '2026-01-01 00:00:00+00' + ($2 || ' minutes')::interval)",
+        )
+        .bind(owner)
+        .bind(minutes)
+        .execute(&pool)
+        .await
+        .expect("seed page photo");
+    }
+    let truth: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT p.id FROM photos p JOIN couple_members m ON m.couple_id = p.couple_id \
+         WHERE m.user_id = $1 ORDER BY p.created_at DESC, p.id DESC",
+    )
+    .bind(id_a)
+    .fetch_all(&pool)
+    .await
+    .expect("ground truth order");
+    assert_eq!(truth.len(), 35);
+
+    let encode = |raw: &str| {
+        raw.bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b':' => {
+                    (byte as char).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect::<String>()
+    };
+    let page = |path: String| {
+        let api = api.clone();
+        let token = a.clone();
+        async move { call(&api, Method::GET, &path, Value::Null, Some(&token)).await }
+    };
+
+    let (status, first) = page("/v1/photos".to_owned()).await;
+    assert_eq!(status, StatusCode::OK);
+    let first_ids: Vec<Uuid> = first["items"]
+        .as_array()
+        .expect("first page items")
+        .iter()
+        .map(|item| {
+            item["id"]
+                .as_str()
+                .expect("photo id")
+                .parse()
+                .expect("uuid")
+        })
+        .collect();
+    assert_eq!(first_ids, truth[..30]);
+    let cursor = first["next_before"]
+        .as_str()
+        .expect("page cursor")
+        .to_owned();
+
+    for bad in ["garbage", "x|y", "2026-01-01|not-a-uuid", ""] {
+        let (status, body) = page(format!("/v1/photos?before={}", encode(bad))).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "invalid_cursor"})
+            ),
+            "cursor {bad:?}"
+        );
+    }
+
+    // Insertions newer than the cursor and deletions not yet fetched happen
+    // between pages: the second page must reflect neither as a duplicate.
+    sqlx::query(
+        "INSERT INTO photos (owner_id, couple_id, object_key, byte_size, created_at) \
+         VALUES ($1, (SELECT couple_id FROM couple_members WHERE user_id = $1), \
+                 'test-page/' || gen_random_uuid()::text, 100, timestamptz '2027-01-01 00:00:00+00')",
+    )
+    .bind(id_a)
+    .execute(&pool)
+    .await
+    .expect("insert newer photo during paging");
+    let deleted = truth[33];
+    let deleted_owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM photos WHERE id = $1")
+        .bind(deleted)
+        .fetch_one(&pool)
+        .await
+        .expect("owner of deleted photo");
+    assert_eq!(
+        call(
+            &api,
+            Method::DELETE,
+            &format!("/v1/photos/{deleted}"),
+            Value::Null,
+            Some(token_of(deleted_owner))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, second) = page(format!("/v1/photos?before={}", encode(&cursor))).await;
+    assert_eq!(status, StatusCode::OK);
+    let second_ids: Vec<Uuid> = second["items"]
+        .as_array()
+        .expect("second page items")
+        .iter()
+        .map(|item| {
+            item["id"]
+                .as_str()
+                .expect("photo id")
+                .parse()
+                .expect("uuid")
+        })
+        .collect();
+    let expected_second: Vec<Uuid> = truth[30..]
+        .iter()
+        .copied()
+        .filter(|id| *id != deleted)
+        .collect();
+    assert_eq!(second_ids, expected_second);
+    assert_eq!(second["next_before"], Value::Null);
+    assert!(first_ids.iter().all(|id| !second_ids.contains(id)));
+
+    let (status, received) = page("/v1/photos?received=true".to_owned()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        received["items"]
+            .as_array()
+            .expect("received items")
+            .iter()
+            .all(|item| item["owner_id"] == id_b.to_string())
+    );
+}
+
+#[sqlx::test]
+async fn image_validation_rejects_empty_truncated_and_oversized_inputs(pool: PgPool) {
+    let api = app(AppState::from_env(pool, 900).expect("test S3 configuration"));
+    let a = create_account(&api, "a@example.test", "Alex").await;
+    let b = create_account(&api, "b@example.test", "Blair").await;
+    assert_eq!(
+        call(
+            &api,
+            Method::POST,
+            "/v1/couple/accept",
+            invite(&api, &a).await,
+            Some(&b)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let expect_error = async |data: &'static [u8], status: StatusCode, code: &str| {
+        let (got, _, body) = image_call(&api, Method::POST, "/v1/photos", &a, data).await;
+        assert_eq!(
+            (
+                got,
+                serde_json::from_slice::<Value>(&body).expect("error JSON")
+            ),
+            (status, json!({"error": code}))
+        );
+    };
+    expect_error(b"", StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image").await;
+    expect_error(
+        &include_bytes!("fixtures/synthetic-gps.jpg")[..64],
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_image",
+    )
+    .await;
+    expect_error(
+        &include_bytes!("fixtures/synthetic-gps.jpg")[..700],
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_image",
+    )
+    .await;
+    expect_error(
+        &include_bytes!("fixtures/synthetic-gps.jpg")[..781],
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_image",
+    )
+    .await;
+    expect_error(
+        &include_bytes!("fixtures/synthetic.png")[..63],
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_image",
+    )
+    .await;
+    expect_error(
+        include_bytes!("fixtures/synthetic-oversized.png"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_image",
+    )
+    .await;
+    let oversized: &'static [u8] = Box::leak(vec![0xff; 8 * 1024 * 1024 + 1].into_boxed_slice());
+    let (status, _, _) = image_call(&api, Method::POST, "/v1/photos", &a, oversized).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A valid PNG is accepted by content and stored re-encoded as JPEG.
+    let (status, _, body) = image_call(
+        &api,
+        Method::POST,
+        "/v1/photos",
+        &a,
+        include_bytes!("fixtures/synthetic.png"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_slice::<Value>(&body).expect("photo metadata")["id"]
+        .as_str()
+        .expect("photo id")
+        .to_owned();
+    let (status, kind, image) =
+        image_call(&api, Method::GET, &format!("/v1/photos/{id}"), &b, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(kind.as_deref(), Some("image/jpeg"));
+    assert!(image.starts_with(&[0xff, 0xd8]));
+}
