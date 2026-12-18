@@ -105,13 +105,47 @@ pub async fn clean_objects(pool: &PgPool, storage: &Storage) -> Result<(), sqlx:
     Ok(())
 }
 
+/// Reclaim the queue row under its lock before touching Garage.
+///
+/// Claiming first means an open attach transaction either wins the row (the
+/// claim then finds nothing and the object is left alone) or this pass wins it
+/// (the attach then finds no staged row and fails without publishing a photo
+/// that points at a deleted object). A row whose object is referenced by a
+/// live photo is stale: acknowledge it without deleting the object. Object
+/// deletion errors other than "not found" retain the row for a later pass,
+/// and an acknowledgement failure still surfaces after the object is gone so
+/// the batch continues and a retry tolerates the absent object.
 pub async fn clean_object(pool: &PgPool, storage: &Storage, key: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let claimed: Option<String> = sqlx::query_scalar(
+        "SELECT object_key FROM object_cleanup WHERE object_key = $1 FOR UPDATE",
+    )
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if claimed.is_none() {
+        return Ok(());
+    }
+    let referenced: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM photos WHERE object_key = $1)")
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?;
+    if referenced {
+        sqlx::query("DELETE FROM object_cleanup WHERE object_key = $1")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
     match storage.delete(key).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => {
             sqlx::query("DELETE FROM object_cleanup WHERE object_key = $1")
                 .bind(key)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
         }
         Err(_) => tracing::warn!("object cleanup failed; entry retained"),
     }
@@ -201,5 +235,133 @@ mod tests {
         ));
         assert!(pass.is_ok(), "the batch scan succeeded");
         assert_eq!(remaining, 0, "retry acknowledges the already absent object");
+    }
+
+    #[sqlx::test]
+    async fn cleanup_never_deletes_an_object_referenced_by_an_open_attach(pool: PgPool) {
+        use std::time::Instant;
+
+        let storage = Storage::from_env().expect("test S3 configuration");
+        let id = Uuid::new_v4();
+        let key = format!("test-active/{id}");
+        let owner: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, display_name, password_hash) \
+             VALUES ($1, 'Alex', 'unused') RETURNING id",
+        )
+        .bind(format!("active-{id}@example.test"))
+        .fetch_one(&pool)
+        .await
+        .expect("seed owner");
+        let partner: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, display_name, password_hash) \
+             VALUES ($1, 'Blair', 'unused') RETURNING id",
+        )
+        .bind(format!("partner-{id}@example.test"))
+        .fetch_one(&pool)
+        .await
+        .expect("seed partner");
+        let couple: Uuid = sqlx::query_scalar("INSERT INTO couples DEFAULT VALUES RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .expect("seed couple");
+        sqlx::query(
+            "INSERT INTO couple_members (user_id, couple_id, slot) VALUES ($1, $3, 1), ($2, $3, 2)",
+        )
+        .bind(owner)
+        .bind(partner)
+        .bind(couple)
+        .execute(&pool)
+        .await
+        .expect("seed members");
+        assert!(
+            storage.put(&key, b"active object".to_vec()).await.is_ok(),
+            "write staged object"
+        );
+        let eligible_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "INSERT INTO object_cleanup (object_key, eligible_at) \
+             VALUES ($1, clock_timestamp() + interval '2 seconds') RETURNING eligible_at",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("stage cleanup row");
+
+        // Hold an attach transaction open: it references the object and has
+        // already removed the staged cleanup row, but has not committed.
+        let mut tx = pool.begin().await.expect("attach transaction");
+        let removed: u64 = sqlx::query(
+            "DELETE FROM object_cleanup WHERE object_key = $1 AND eligible_at > clock_timestamp()",
+        )
+        .bind(&key)
+        .execute(&mut *tx)
+        .await
+        .expect("attach removes staged row")
+        .rows_affected();
+        assert_eq!(removed, 1);
+        let photo: Uuid = sqlx::query_scalar(
+            "INSERT INTO photos (owner_id, couple_id, object_key, byte_size) \
+             VALUES ($1, $2, $3, 13) RETURNING id",
+        )
+        .bind(owner)
+        .bind(couple)
+        .bind(&key)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("attach inserts photo row");
+
+        // Wait until the staged row becomes eligible (condition on the
+        // database clock, not a fixed delay), then run a maintenance pass
+        // concurrently with the still-open attach transaction.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let due: bool = sqlx::query_scalar("SELECT clock_timestamp() >= $1::timestamptz")
+                .bind(eligible_at)
+                .fetch_one(&pool)
+                .await
+                .expect("read database clock");
+            if due {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "staged row never became eligible"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let pass_pool = pool.clone();
+        let pass_storage = storage.clone();
+        let pass = tokio::spawn(async move { clean_objects(&pass_pool, &pass_storage).await });
+        let object_deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if matches!(
+                storage.0.head(&Path::from(key.as_str())).await,
+                Err(object_store::Error::NotFound { .. })
+            ) {
+                break;
+            }
+            if pass.is_finished() || Instant::now() >= object_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tx.commit().await.expect("commit attach transaction");
+        let _ = pass.await;
+
+        let survived = storage.get(&key).await;
+        // Clean up the synthetic photo and object even when the assertion fails.
+        sqlx::query("DELETE FROM photos WHERE id = $1")
+            .bind(photo)
+            .execute(&pool)
+            .await
+            .expect("remove synthetic photo");
+        clean_objects(&pool, &storage)
+            .await
+            .expect("final cleanup pass");
+
+        assert!(
+            matches!(&survived, Ok(bytes) if bytes.as_ref() == b"active object"),
+            "maintenance must not delete an object referenced by a committed photo"
+        );
     }
 }
